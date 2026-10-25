@@ -1,0 +1,19 @@
+services:
+  backend:
+    build: .
+    ports: ["3000:3000"]
+    environment:
+      PORT: 3000
+      WHATSAPP_PROVIDER: mock
+      WHATSAPP_VERIFY_TOKEN: change-me
+    depends_on: [postgres]
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: medicine_finder
+      POSTGRES_USER: medicine
+      POSTGRES_PASSWORD: medicine
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+volumes:
+  pgdata:

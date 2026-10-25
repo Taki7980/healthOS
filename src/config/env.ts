@@ -7,11 +7,15 @@ const _schema = z.object({
   INVENTORY_FRESH_MINUTES: z.coerce.number().default(60),
   RESERVATION_TTL_MINUTES: z.coerce.number().default(15),
   ADMIN_API_KEY: z.string().optional(),
-  WHATSAPP_PROVIDER: z.enum(['mock','cloud']).default('mock'),
+  WHATSAPP_PROVIDER: z.enum(['mock','cloud','dial']).default('mock'),
   WHATSAPP_ACCESS_TOKEN: z.string().optional(),
   WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
   WHATSAPP_VERIFY_TOKEN: z.string().optional(),
   WHATSAPP_APP_SECRET: z.string().optional(),
+  DIAL_API_KEY: z.string().optional(),
+  DIAL_WEBHOOK_SECRET: z.string().optional(),
+  DIAL_PHONE_NUMBER: z.string().optional(),
+  DIAL_BASE_URL: z.string().default('https://api.getdial.ai'),
 });
 
 const _parsed = _schema.safeParse(process.env);

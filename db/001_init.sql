@@ -1,0 +1,10 @@
+CREATE EXTENSION IF NOT EXISTS postgis;
+CREATE TABLE IF NOT EXISTS pharmacies (id uuid PRIMARY KEY,name text NOT NULL,phone_number text NOT NULL,latitude double precision NOT NULL,longitude double precision NOT NULL,location geography(Point,4326),active boolean NOT NULL DEFAULT true,created_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS pharmacies_location_idx ON pharmacies USING gist(location);
+CREATE TABLE IF NOT EXISTS medicines (id uuid PRIMARY KEY,brand_name text NOT NULL,generic_name text,normalized_name text NOT NULL UNIQUE,active boolean NOT NULL DEFAULT true);
+CREATE TABLE IF NOT EXISTS pharmacy_inventory (id uuid PRIMARY KEY,pharmacy_id uuid REFERENCES pharmacies(id),medicine_id uuid REFERENCES medicines(id),availability_status text NOT NULL,quantity integer,last_confirmed_at timestamptz,UNIQUE(pharmacy_id,medicine_id));
+CREATE TABLE IF NOT EXISTS customers (id uuid PRIMARY KEY,phone_number text UNIQUE NOT NULL,whatsapp_id text UNIQUE,status text NOT NULL DEFAULT 'ACTIVE',warning_count integer NOT NULL DEFAULT 0,latitude double precision,longitude double precision,location_updated_at timestamptz);
+CREATE TABLE IF NOT EXISTS medicine_searches (id uuid PRIMARY KEY,customer_id uuid REFERENCES customers(id),latitude double precision NOT NULL,longitude double precision NOT NULL,status text NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS reservations (id uuid PRIMARY KEY,search_id uuid REFERENCES medicine_searches(id),customer_id uuid REFERENCES customers(id),pharmacy_id uuid REFERENCES pharmacies(id),status text NOT NULL,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS whatsapp_messages (id uuid PRIMARY KEY,wa_message_id text UNIQUE NOT NULL,direction text NOT NULL,phone_number text NOT NULL,message_type text NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS audit_logs (id uuid PRIMARY KEY,actor_type text NOT NULL,actor_id text,action text NOT NULL,entity_type text NOT NULL,entity_id text,metadata jsonb NOT NULL DEFAULT '{}',created_at timestamptz NOT NULL DEFAULT now());
