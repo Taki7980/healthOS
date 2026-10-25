@@ -23,10 +23,24 @@ The supplied research report is a generic B2B SaaS planning template, not a medi
 
 ```mermaid
 flowchart TD
- C[Customer WhatsApp] --> W[WhatsApp Cloud API] --> A[Fastify API]
- A --> S[Search] & R[Reservation] & M[Messaging]
- S --> D[(PostgreSQL + PostGIS)]
- A -. optional .-> H[Hermes AI]
+    C["Customer (WhatsApp)"] -->|1. Text Query e.g. Paracetamol| W["WhatsApp Cloud API"]
+    W -->|2. Webhook Event with X-Hub-Signature-256| A["Fastify API (App Router)"]
+    
+    subgraph ConversationEngine ["State Machine Loop"]
+        A --> StateCheck{"Customer Has Location?"}
+        StateCheck -->|No| RequestLocation["Prompt Customer for GPS Pin via WhatsApp"]
+        StateCheck -->|Yes| ExecSearch["Trigger Geospatial Search"]
+        RequestLocation -->|Customer sends location pin| UpdateLocation["Store Coordinates & ExecSearch"]
+    end
+    
+    subgraph Fulfilment ["Inventory & Radius Engine"]
+        ExecSearch --> Haversine["Geospatial Haversine Filter (<= 5km)"]
+        Haversine --> InventoryCheck["Match Pharmacy Stock & Operating Hours"]
+        InventoryCheck --> FormattedList["Assemble Top 3 Closest Pharmacies + Direct Call Link"]
+    end
+    
+    FormattedList --> SendWA["Outbound WhatsApp Response"]
+    SendWA --> C
 ```
 
 ## Run
