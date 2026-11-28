@@ -6,31 +6,35 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/server.js",
+    "start": "node dist/src/server.js",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src test --ext .ts",
+    "lint": "eslint src test scripts",
+    "smoke": "tsx scripts/smoke.ts",
     "test": "vitest run",
-    "test:integration": "vitest run test/integration.test.ts",
-    "db:migrate": "node scripts/migrate.js",
-    "db:seed": "node scripts/seed.js"
+    "test:integration": "vitest run test/integration",
+    "db:migrate": "tsx scripts/migrate.ts",
+    "db:seed": "tsx scripts/seed.ts"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.1",
     "@fastify/helmet": "^13.0.1",
+    "@fastify/rate-limit": "^10.3.0",
     "@fastify/swagger": "^9.4.2",
     "@fastify/swagger-ui": "^5.2.2",
-    "fastify-raw-body": "^5.0.0",
     "fastify": "^5.4.0",
+    "pg": "^8.23.1",
     "pino": "^9.7.0",
     "zod": "^3.25.67"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
     "@eslint/js": "^9.28.0",
     "@types/node": "^22.15.30",
+    "@types/pg": "^8.23.1",
     "eslint": "^9.28.0",
     "tsx": "^4.19.4",
-    "typescript-eslint": "^8.34.0",
     "typescript": "^5.8.3",
+    "typescript-eslint": "^8.34.0",
     "vitest": "^3.2.4"
   }
 }

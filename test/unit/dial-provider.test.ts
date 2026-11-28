@@ -67,6 +67,7 @@ describe('DialMessagingProvider Unit Tests', () => {
           channel: 'whatsapp',
           from: '+15551234567',
         }),
+        signal: expect.any(AbortSignal),
       });
     });
 
@@ -200,6 +201,7 @@ describe('DialMessagingProvider Unit Tests', () => {
           instruction: 'You have a new medicine reservation MED-5678 pending confirmation.',
           from: '+15559998888',
         }),
+        signal: expect.any(AbortSignal),
       });
 
       expect(result).toEqual({ callId: 'dial-call-abc-123' });

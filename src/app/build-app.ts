@@ -1,236 +1,330 @@
-import Fastify from 'fastify';
-import rawBody from 'fastify-raw-body';
-import {createHmac,timingSafeEqual} from 'node:crypto';
+import Fastify, {type FastifyReply, type FastifyRequest} from 'fastify';
+import {createHash, randomUUID, timingSafeEqual} from 'node:crypto';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
+import rateLimit from '@fastify/rate-limit';
 import {z} from 'zod';
-import {Store,distanceKm,normalizeMedicine,SearchStatus} from '../modules/core/domain.js';
-import {MockMessagingProvider,WhatsAppCloudProvider,DialMessagingProvider,MessagingProvider} from '../infrastructure/messaging/providers.js';
-import {env,settings} from '../config/env.js';
+import {normalizeMedicine} from '../modules/core/domain.js';
+import type {Repository} from '../modules/core/repository.js';
+import {MemoryRepository} from '../modules/core/memory-repository.js';
+import {runSearch} from '../modules/search/service.js';
+import {matchMedicine} from '../modules/search/match.js';
+import {parseStock} from '../modules/inventory/stock.js';
+import {createReservation, expireReservations, respondToReservation} from '../modules/reservations/service.js';
+import {handleInbound, type Inbound} from '../modules/whatsapp/conversation.js';
+import {SarvamSpeechProvider, type SpeechProvider} from '../infrastructure/speech/speech.js';
+import {MediaTooLargeError, MockMessagingProvider, WhatsAppCloudProvider, DialMessagingProvider, type MessagingProvider} from '../infrastructure/messaging/providers.js';
+import {verifyDialSignature, verifyMetaSignature} from '../infrastructure/messaging/signatures.js';
+import {env} from '../config/env.js';
+import {errorBody, type ErrorCode} from '../common/errors.js';
 
-const defaultStore = new Store();
-let defaultMessaging: MessagingProvider;
-if (env.WHATSAPP_PROVIDER === 'cloud' && env.WHATSAPP_ACCESS_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID) {
-  defaultMessaging = new WhatsAppCloudProvider(env.WHATSAPP_ACCESS_TOKEN, env.WHATSAPP_PHONE_NUMBER_ID);
-} else if (env.WHATSAPP_PROVIDER === 'dial' && env.DIAL_API_KEY) {
-  defaultMessaging = new DialMessagingProvider(env.DIAL_API_KEY, env.DIAL_PHONE_NUMBER, env.DIAL_BASE_URL);
-} else {
-  defaultMessaging = new MockMessagingProvider();
+declare module 'fastify' {
+  interface FastifyRequest { rawBody?: string }
 }
-const auth=(req:any,reply:any)=>{if(env.ADMIN_API_KEY&&req.headers['x-admin-key']!==env.ADMIN_API_KEY)return reply.code(401).send({error:{code:'UNAUTHORIZED',message:'Unauthorized'}});};
-const validDialSignature = (req: any) => {
-  if (!env.DIAL_WEBHOOK_SECRET) return env.NODE_ENV !== 'production';
-  const sigHeader = String(req.headers['x-dial-signature'] || '');
-  if (!sigHeader) return false;
 
-  let timestampStr = String(req.headers['x-dial-timestamp'] || '');
-  let signatureHex = sigHeader;
-
-  // Support official Dial format: "t=<unix-seconds>,v1=<hex-hmac>"
-  if (sigHeader.includes('t=') && sigHeader.includes('v1=')) {
-    const parts = Object.fromEntries(sigHeader.split(',').map((p) => p.split('=')));
-    timestampStr = parts.t || '';
-    signatureHex = parts.v1 || '';
-  }
-
-  if (!signatureHex || !timestampStr) return false;
-  const ts = Number(timestampStr);
-  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) >= 300) return false;
-  if (typeof req.rawBody !== 'string') return false;
-
-  const payloadToSign = `${timestampStr}.${req.rawBody}`;
-  const expected = createHmac('sha256', env.DIAL_WEBHOOK_SECRET).update(payloadToSign).digest('hex');
-
-  const a = Buffer.from(signatureHex, 'hex');
-  const b = Buffer.from(expected, 'hex');
-  if (a.length !== b.length || a.length === 0) return false;
-  return timingSafeEqual(a, b);
-};
-const validSignature=(req:any)=>{if(!env.WHATSAPP_APP_SECRET)return env.NODE_ENV!=='production';const ts=Number(req.headers['x-hub-timestamp']||0);if(!ts||Math.abs(Date.now()/1000-ts)>300)return false;const signature=String(req.headers['x-hub-signature-256']||'');if(!signature.startsWith('sha256='))return false;const expected=createHmac('sha256',env.WHATSAPP_APP_SECRET).update(req.rawBody||'').digest('hex');const a=Buffer.from(signature.slice(7)),b=Buffer.from(expected);return a.length===b.length&&timingSafeEqual(a,b);};
 export interface BuildAppOptions {
   messaging?: MessagingProvider;
-  store?: Store;
+  repository?: Repository;
+  speech?: SpeechProvider;
 }
 
-export function buildApp(options?: BuildAppOptions){
- const store = options?.store || defaultStore;
- let messaging: MessagingProvider = options?.messaging || defaultMessaging;
- const formatResults=(b:{customerId:string;latitude:number;longitude:number;medicines:string[]})=>{const items=b.medicines.map(raw=>({rawInput:raw,medicineId:store.medicines.find(m=>m.normalizedName===normalizeMedicine(raw))?.id}));const search={id:crypto.randomUUID(),customerId:b.customerId,latitude:b.latitude,longitude:b.longitude,items,status:'SEARCHING' as SearchStatus,createdAt:Date.now()};store.searches.push(search);const results=store.pharmacies.filter(p=>p.active&&distanceKm(b.latitude,b.longitude,p.latitude,p.longitude)<=settings.searchRadiusKm).map(p=>{const matched=items.filter(i=>store.inventory.some(x=>x.pharmacyId===p.id&&x.medicineId===i.medicineId&&x.status==='IN_STOCK'&&Date.now()-x.lastConfirmedAt<=settings.inventoryFreshMs)).length;return {pharmacy:p,matched,total:items.length,distanceKm:distanceKm(b.latitude,b.longitude,p.latitude,p.longitude)};}).sort((a,b)=>b.matched/a.total-a.matched/b.total||a.distanceKm-b.distanceKm);search.status='RESULTS_AVAILABLE';return {searchId:search.id,results};};
- const app=Fastify({logger:true,bodyLimit:1024*1024});
- app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (req, body, done) => {
-   try {
-     (req as any).rawBody = body.toString('utf8');
-     const json = JSON.parse((req as any).rawBody);
-     done(null, json);
-   } catch (err: any) {
-     done(err, undefined);
-   }
- });
- app.register(cors); app.register(helmet); app.register(swagger,{openapi:{info:{title:'Medicine Finder API',version:'0.1.0'}}}); app.register(swaggerUi,{routePrefix:'/docs'});
- app.get('/health',async()=>({status:'ok'})); app.get('/ready',async()=>({status:'ready'}));
- app.post('/webhooks/dial', { config: { rawBody: true } }, async (req, reply) => {
-   if (!validDialSignature(req)) {
-     return reply.code(401).send({ error: { code: 'INVALID_SIGNATURE', message: 'Invalid Dial webhook signature' } });
-   }
-   const body = req.body as any;
-   const eventType = body?.type;
-   const eventId = String(req.headers['x-dial-event-id'] || body?.id || '');
-   if (eventType === 'webhook.ping') {
-     return reply.code(200).send({ received: true, ping: 'pong' });
-   }
-   if (eventType !== 'message.received') {
-     return reply.code(200).send({ received: true, ignored: true });
-   }
-   const _now = Date.now();
-   for (const [k, t] of store.processedMessages) if (_now - t > 21600000) store.processedMessages.delete(k);
-   for (const [k, v] of store.sessions) if (_now - v.lastSeen > 86400000) store.sessions.delete(k);
+const defaultMessaging = (): MessagingProvider => {
+  if (env.WHATSAPP_PROVIDER === 'cloud' && env.WHATSAPP_ACCESS_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID) return new WhatsAppCloudProvider(env.WHATSAPP_ACCESS_TOKEN, env.WHATSAPP_PHONE_NUMBER_ID);
+  if (env.WHATSAPP_PROVIDER === 'dial' && env.DIAL_API_KEY) return new DialMessagingProvider(env.DIAL_API_KEY, env.DIAL_PHONE_NUMBER, env.DIAL_BASE_URL);
+  return new MockMessagingProvider();
+};
 
-   if (eventId && store.processedMessages.has(eventId)) {
-     return reply.code(200).send({ received: true, deduplicated: true });
-   }
+const statusCode: Record<number, ErrorCode> = {400: 'VALIDATION_ERROR', 401: 'UNAUTHORIZED', 404: 'NOT_FOUND', 409: 'CONFLICT', 429: 'RATE_LIMITED'};
+const fail = (reply: FastifyReply, status: number, message: string) => reply.code(status).send(errorBody(statusCode[status] ?? 'VALIDATION_ERROR', message));
+const sameSecret = (given: string, expected: string) => {
+  const a = Buffer.from(given), b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+const header = (req: FastifyRequest, name: string) => {
+  const value = req.headers[name];
+  return typeof value === 'string' ? value : undefined;
+};
+// Unsigned webhooks are tolerated only outside production (env.ts refuses to boot production without the secret).
+const unsignedAllowed = () => env.NODE_ENV !== 'production';
+const phone = (value: string) => `+${value.replace(/\D/g, '')}`;
 
-   const from = String(body?.data?.from || '');
-   const text = String(body?.data?.body || '').trim();
-   if (!from || !text) {
-     if (eventId) store.processedMessages.set(eventId, _now);
-     return reply.code(200).send({ received: true, skipped: true });
-   }
+const idParams = z.object({id: z.string().min(1)});
+const pharmacyFields = z.object({
+  name: z.string().min(1).max(120),
+  // Must include the country code: Meta sends senders as full international digits, so a bare local number never matches.
+  phoneNumber: z.string().regex(/^\+?[1-9][\d\s-]{7,19}$/).refine(v => /^\d{11,15}$/.test(v.replace(/\D/g, '')), 'Include the country code, e.g. +91 98300 12345'),
+  address: z.string().max(300).optional(),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  searchRadiusKm: z.number().positive().max(25).optional(),
+  plan: z.enum(['basic', 'pro']).optional(),
+});
 
-   const session = store.sessions.get(from) || { lastSeen: _now };
-   session.lastSeen = _now;
+// Meta Cloud webhook shape (only the fields we read). Unknown message types still arrive with id/from.
+const metaMessage = z.object({
+  id: z.string(),
+  from: z.string(),
+  type: z.string(),
+  text: z.object({body: z.string()}).optional(),
+  location: z.object({latitude: z.coerce.number(), longitude: z.coerce.number()}).optional(),
+  interactive: z.object({button_reply: z.object({id: z.string()}).optional(), list_reply: z.object({id: z.string()}).optional()}).optional(),
+  button: z.object({payload: z.string().optional(), text: z.string().optional()}).optional(),
+  audio: z.object({id: z.string()}).optional(),
+  image: z.object({id: z.string()}).optional(),
+});
+const metaBody = z.object({entry: z.array(z.object({changes: z.array(z.object({value: z.object({messages: z.array(z.unknown()).optional()}).passthrough()}))})).default([])}).passthrough();
 
-   // Check if body contains coordinates (e.g. "loc: 22.5726, 88.3639" or "22.5726, 88.3639")
-   const locMatch = text.match(/^(-?\d+(\.\d+)?)\s*,\s*(-?\d+(\.\d+)?)$/);
-   if (locMatch) {
-     session.latitude = parseFloat(locMatch[1]);
-     session.longitude = parseFloat(locMatch[3]);
-     store.sessions.set(from, session);
-     if (session.pendingMedicineText) {
-       const medicine = session.pendingMedicineText;
-       const result = formatResults({ customerId: `dial:${from}`, latitude: session.latitude, longitude: session.longitude, medicines: [medicine] });
-       try {
-         await messaging.sendText(from, result.results.length ? `Found ${result.results.length} nearby pharmacy options for ${medicine}. Search ID: ${result.searchId}` : 'No nearby pharmacy confirmed availability.');
-         session.pendingMedicineText = undefined;
-       } catch (err) {
-         // Rollback newly added search on failure to prevent duplicate phantom searches on retry
-         const searchIdx = store.searches.findIndex(s => s.id === result.searchId);
-         if (searchIdx !== -1) store.searches.splice(searchIdx, 1);
-         throw err;
-       }
-     } else {
-       await messaging.sendText(from, 'Coordinates received. Now send the medicine name.');
-     }
-     if (eventId) store.processedMessages.set(eventId, _now);
-     return reply.send({ received: true, location: { latitude: session.latitude, longitude: session.longitude } });
-   }
+const dialBody = z.object({
+  id: z.string().optional(),
+  type: z.string().optional(),
+  data: z.object({from: z.string().optional(), body: z.string().optional()}).passthrough().optional(),
+}).passthrough();
 
-   if (!session.latitude || !session.longitude) {
-     session.pendingMedicineText = text;
-     store.sessions.set(from, session);
-     await messaging.sendText(from, 'Please share your location (coordinates: lat, lng) so I can search nearby pharmacies.');
-   } else {
-     const result = formatResults({
-       customerId: `dial:${from}`,
-       latitude: session.latitude,
-       longitude: session.longitude,
-       medicines: text.split(/[\n,]/).map((x: string) => x.trim()).filter(Boolean),
-     });
-     try {
-       await messaging.sendText(
-         from,
-         result.results.length
-           ? `Found ${result.results.length} nearby pharmacies. Best match: ${result.results[0].pharmacy.name}. Search ID: ${result.searchId}`
-           : 'No nearby pharmacy confirmed availability for these medicines.'
-       );
-     } catch (err) {
-       const searchIdx = store.searches.findIndex(s => s.id === result.searchId);
-       if (searchIdx !== -1) store.searches.splice(searchIdx, 1);
-       throw err;
-     }
-   }
-   if (eventId) store.processedMessages.set(eventId, _now);
-   return reply.send({ received: true });
-   });
+export function buildApp(options: BuildAppOptions = {}) {
+  const repository = options.repository ?? new MemoryRepository();
+  const messaging = options.messaging ?? defaultMessaging();
+  // Request logs drop the query string: the Meta verify call carries hub.verify_token there.
+  const logger = env.NODE_ENV !== 'test' && {serializers: {req: (req: {method?: string; url?: string; ip?: string}) => ({method: req.method, url: req.url?.split('?')[0], remoteAddress: req.ip})}};
+  const app = Fastify({logger, bodyLimit: 1024 * 1024, trustProxy: env.TRUST_PROXY});
+  const log = (error: unknown, message: string) => app.log.error({err: error}, message);
+  const speech = options.speech ?? (env.SARVAM_API_KEY ? new SarvamSpeechProvider(env.SARVAM_API_KEY) : undefined);
+  const deps = {repository, messaging, speech, log};
 
- app.get('/webhooks/whatsapp',async(req,reply)=>{const q=req.query as Record<string,string>;if(q['hub.verify_token']!==env.WHATSAPP_VERIFY_TOKEN)return reply.code(403).send('forbidden');return reply.send(q['hub.challenge']||'');});
- app.post('/webhooks/whatsapp',{config:{rawBody:true}},async(req,reply)=>{if(!validSignature(req))return reply.code(401).send({error:{code:'INVALID_SIGNATURE',message:'Invalid webhook signature'}});const body=req.body as any;const message=body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];if(!message)return reply.code(200).send({received:true});const _now=Date.now();// ponytail: lazy eviction; Redis+TTL is upgrade path
-for(const[k,t]of store.processedMessages)if(_now-t>21600000)store.processedMessages.delete(k);for(const[k,v]of store.sessions)if(_now-v.lastSeen>86400000)store.sessions.delete(k);    if (store.processedMessages.has(message.id)) return reply.code(200).send({ received: true, deduplicated: true });
-    const from = message.from;
-    const session = store.sessions.get(from) || { lastSeen: _now };
-    session.lastSeen = _now;
-
-    if (message.type === 'location') {
-      session.latitude = Number(message.location.latitude);
-      session.longitude = Number(message.location.longitude);
-      store.sessions.set(from, session);
-      if (session.pendingMedicineText) {
-        const medicine = session.pendingMedicineText;
-        const result = formatResults({ customerId: `wa:${from}`, latitude: session.latitude, longitude: session.longitude, medicines: [medicine] });
-        try {
-          await messaging.sendText(from, result.results.length ? `Found ${result.results.length} nearby pharmacy options for ${medicine}. Search ID: ${result.searchId}` : 'No nearby pharmacy confirmed availability.');
-          session.pendingMedicineText = undefined;
-        } catch (err) {
-          const searchIdx = store.searches.findIndex(s => s.id === result.searchId);
-          if (searchIdx !== -1) store.searches.splice(searchIdx, 1);
-          throw err;
-        }
-      } else {
-        await messaging.sendText(from, 'Location received. Now send the medicine name.');
-      }
-      store.processedMessages.set(message.id, _now);
-      return reply.send({ received: true, location: { latitude: session.latitude, longitude: session.longitude } });
-    }
-
-    if (message.type === 'text') {
-      const text = String(message.text?.body || '').trim();
-      if (!session.latitude || !session.longitude) {
-        session.pendingMedicineText = text;
-        store.sessions.set(from, session);
-        await messaging.sendText(from, 'Please share your current location so I can search nearby pharmacies.');
-      } else {
-        const result = formatResults({ customerId: `wa:${from}`, latitude: session.latitude, longitude: session.longitude, medicines: text.split(/[\n,]/).map((x: string) => x.trim()).filter(Boolean) });
-        try {
-          await messaging.sendText(from, result.results.length ? `Search ${result.searchId} found ${result.results.length} nearby pharmacy options.` : 'No nearby pharmacy confirmed availability.');
-        } catch (err) {
-          const searchIdx = store.searches.findIndex(s => s.id === result.searchId);
-          if (searchIdx !== -1) store.searches.splice(searchIdx, 1);
-          throw err;
-        }
-      }
-      store.processedMessages.set(message.id, _now);
-      return reply.send({ received: true });
-    }
-    return reply.send({ received: true });
+  // Keep the exact bytes: webhook HMACs are computed over the raw body.
+  app.addContentTypeParser('application/json', {parseAs: 'string'}, (req, body, done) => {
+    req.rawBody = String(body);
+    try { done(null, req.rawBody ? JSON.parse(req.rawBody) : {}); }
+    catch (error) { done(Object.assign(error instanceof Error ? error : new Error('Invalid JSON'), {statusCode: 400}), undefined); }
   });
- app.post('/searches',async(req,reply)=>{const parsed=z.object({customerId:z.string(),latitude:z.number(),longitude:z.number(),medicines:z.array(z.string()).min(1)}).strict().safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:{code:'VALIDATION_ERROR',message:'Invalid request'}});return reply.send(formatResults(parsed.data));});
- app.post('/reservations',async(req,reply)=>{const p=z.object({searchId:z.string(),customerId:z.string(),pharmacyId:z.string()}).strict().safeParse(req.body);if(!p.success)return reply.code(400).send({error:{code:'VALIDATION_ERROR',message:'Invalid request'}});const s=store.searches.find(x=>x.id===p.data.searchId);if(!s)return reply.code(404).send({error:{code:'NOT_FOUND',message:'Search not found'}});if(store.reservations.some(r=>r.searchId===p.data.searchId&&r.status==='PENDING'))return reply.code(409).send({error:{code:'CONFLICT',message:'Reservation already exists'}});const stillAvailable=s.items.some(i=>i.medicineId&&store.inventory.some(x=>x.pharmacyId===p.data.pharmacyId&&x.medicineId===i.medicineId&&x.status==='IN_STOCK'&&Date.now()-x.lastConfirmedAt<=settings.inventoryFreshMs));if(!stillAvailable)return reply.code(409).send({error:{code:'CONFLICT',message:'Inventory no longer available at this pharmacy'}});const r={id:`MED-${crypto.randomUUID().slice(0,6).toUpperCase()}`,...p.data,status:'PENDING' as const,expiresAt:Date.now()+settings.reservationTtlMs};store.reservations.push(r);    const ph = store.pharmacies.find(x => x.id === p.data.pharmacyId);
-    if (ph) {
-      let interactiveSent = false;
-      try {
-        await messaging.sendInteractiveMessage(ph.phoneNumber, `New reservation ${r.id}`, ['CONFIRM', 'CANNOT_FULFILL']);
-        interactiveSent = true;
-      } catch (msgErr) {
-        app.log.error({ err: msgErr, reservationId: r.id }, 'pharmacy interactive message failed, initiating voice fallback');
-      }
-
-      // Voice fallback triggered only when interactive messaging fails
-      if (!interactiveSent && messaging.placeVoiceCall) {
-        try {
-          await messaging.placeVoiceCall(ph.phoneNumber, `Urgent medicine reservation ${r.id} pending confirmation in healthOS.`);
-        } catch (voiceErr) {
-          app.log.error({ err: voiceErr, reservationId: r.id }, 'pharmacy voice call fallback failed');
-        }
-      }
-    }
-    return reply.code(201).send(r);
+  // The prescription "View" form posts no data we read; accept the type so the browser's POST is not rejected.
+  app.addContentTypeParser('application/x-www-form-urlencoded', {parseAs: 'string', bodyLimit: 1024}, (_req, _body, done) => done(null, {}));
+  app.addContentTypeParser('text/csv', {parseAs: 'string'}, (_req, body, done) => done(null, String(body)));
+  app.setErrorHandler((error: {statusCode?: number; code?: string; message: string}, _req, reply) => {
+    // 23505 = Postgres unique violation: a check-then-insert race lost; answer 409 and keep the row values (phone numbers) out of error logs.
+    if (error.code === '23505') return fail(reply, 409, 'Already exists');
+    const status = error.statusCode ?? 500;
+    if (status >= 500) { log(error, 'request failed'); return reply.code(500).send({error: {code: 'INTERNAL', message: 'Internal error'}}); }
+    return fail(reply, status, error.message);
   });
- app.post('/pharmacy-requests/:id/respond',async(req,reply)=>{const p=z.object({status:z.enum(['CONFIRMED','CANNOT_FULFILL'])}).safeParse(req.body);if(!p.success)return reply.code(400).send({error:{code:'VALIDATION_ERROR',message:'Use CONFIRMED or CANNOT_FULFILL'}});const r=store.reservations.find(x=>x.id===(req.params as any).id);if(!r)return reply.code(404).send({error:{code:'NOT_FOUND',message:'Reservation not found'}});if(r.expiresAt<=Date.now())r.status='EXPIRED';if(r.status!=='PENDING')return reply.code(409).send({error:{code:'CONFLICT',message:'Reservation is no longer pending'}});if(p.data.status==='CONFIRMED'){r.status='CONFIRMED';await messaging.sendText(r.customerId,`Pharmacy confirmed reservation ${r.id}. It expires at ${new Date(r.expiresAt).toISOString()}.`);}else{r.status='CANCELLED';}return reply.send(r);});
- app.get('/admin/analytics/overview',{preHandler:auth},async()=>{const completed=store.reservations.filter(r=>r.status==='CONFIRMED').length;const total=store.searches.length;return {searches:total,uniqueCustomers:new Set(store.searches.map(s=>s.customerId)).size,successfulSearches:store.searches.filter(s=>s.status==='RESULTS_AVAILABLE').length,successRate:total?store.searches.filter(s=>s.status==='RESULTS_AVAILABLE').length/total:0,reservations:store.reservations.length,completedReservations:completed};});
- app.get('/pharmacies/:id/inventory',{preHandler:auth},async(req)=>store.inventory.filter(i=>i.pharmacyId===(req.params as any).id));
- app.post('/pharmacies/:id/inventory',{preHandler:auth},async(req,reply)=>{const pharmacyId=(req.params as any).id;const p=z.object({medicineId:z.string(),status:z.enum(['IN_STOCK','OUT_OF_STOCK','UNKNOWN']),quantity:z.number().int().nonnegative().optional()}).strict().safeParse(req.body);if(!p.success)return reply.code(400).send({error:{code:'VALIDATION_ERROR',message:'Invalid inventory payload'}});if(!store.pharmacies.some(x=>x.id===pharmacyId))return reply.code(404).send({error:{code:'NOT_FOUND',message:'Pharmacy not found'}});const existing=store.inventory.find(x=>x.pharmacyId===pharmacyId&&x.medicineId===p.data.medicineId);if(existing)Object.assign(existing,p.data,{lastConfirmedAt:Date.now()});else store.inventory.push({pharmacyId,...p.data,lastConfirmedAt:Date.now()});return reply.send(store.inventory.find(x=>x.pharmacyId===pharmacyId&&x.medicineId===p.data.medicineId));});
- app.post('/admin/pharmacies',{preHandler:auth},async(req,reply)=>{const p=z.object({name:z.string(),phoneNumber:z.string(),latitude:z.number(),longitude:z.number()}).strict().safeParse(req.body);if(!p.success)return reply.code(400).send({error:{code:'VALIDATION_ERROR',message:'Invalid payload'}});const pharmacy={id:crypto.randomUUID(),...p.data,active:true,searchRadiusKm:2};store.pharmacies.push(pharmacy);return reply.code(201).send(pharmacy);});
- const expiryTimer=setInterval(()=>{for(const r of store.reservations)if(r.status==='PENDING'&&r.expiresAt<=Date.now())r.status='EXPIRED';},30_000);expiryTimer.unref();
- return app;
+
+  const adminAuth = async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!env.ADMIN_API_KEY) return; // dev only; env.ts requires a key in production
+    const given = header(req, 'x-admin-key');
+    if (!given || !sameSecret(given, env.ADMIN_API_KEY)) return fail(reply, 401, 'Unauthorized');
+  };
+
+  // Per client IP; behind a load balancer set TRUST_PROXY=true or every user shares the proxy's IP.
+  // shortcut: counters live in process memory, so the limit is per instance; pass a Redis store when running several replicas.
+  app.register(rateLimit, {max: 300, timeWindow: '1 minute'});
+  app.register(cors);
+  app.register(helmet);
+  app.register(swagger, {openapi: {info: {title: 'HealthOS Medicine Finder API', version: '0.2.0'}}});
+  app.register(swaggerUi, {routePrefix: '/docs'});
+
+  // Routes go in a child plugin so they are declared after rate-limit has loaded; its per-route hooks only attach to routes added later.
+  app.register(async app => {
+    const unlimited = {config: {rateLimit: false}} as const;
+    app.get('/health', unlimited, async () => ({status: 'ok'}));
+    app.get('/ready', unlimited, async () => { await repository.getPharmacy('__ready__'); return {status: 'ready'}; });
+
+    // --- WhatsApp Cloud ---
+    app.get('/webhooks/whatsapp', async (req, reply) => {
+      const q = req.query as Record<string, string | undefined>;
+      if (!env.WHATSAPP_VERIFY_TOKEN || (q['hub.mode'] !== undefined && q['hub.mode'] !== 'subscribe') || q['hub.verify_token'] !== env.WHATSAPP_VERIFY_TOKEN) return reply.code(403).send('forbidden');
+      return reply.type('text/plain').send(q['hub.challenge'] ?? '');
+    });
+
+    app.post('/webhooks/whatsapp', unlimited, async (req, reply) => {
+      const valid = env.WHATSAPP_APP_SECRET ? verifyMetaSignature(req.rawBody, header(req, 'x-hub-signature-256'), env.WHATSAPP_APP_SECRET) : unsignedAllowed();
+      if (!valid) return reply.code(401).send(errorBody('INVALID_SIGNATURE', 'Invalid webhook signature'));
+      const body = metaBody.safeParse(req.body);
+      if (!body.success) return reply.send({received: true, ignored: true});
+      const messages = body.data.entry.flatMap(e => e.changes.flatMap(c => c.value.messages ?? []));
+      let result: Record<string, unknown> = {};
+      let failed = false, inFlight = false;
+      // Status callbacks (delivered/read) carry no messages and are acknowledged as-is.
+      // Each message is handled on its own, so one that keeps failing does not block the rest of the batch; handled ones dedupe on retry.
+      for (const raw of messages) {
+        const m = metaMessage.safeParse(raw);
+        if (!m.success) { app.log.warn({issues: m.error.issues.length}, 'skipped unparseable WhatsApp message'); continue; }
+        const msg = m.data;
+        const text = msg.text?.body ?? msg.interactive?.button_reply?.id ?? msg.interactive?.list_reply?.id ?? msg.button?.payload ?? msg.button?.text;
+        const inbound: Inbound = {channel: 'wa', from: msg.from, messageId: msg.id, text, location: msg.location, audio: msg.audio, image: msg.image};
+        try {
+          const r = await handleInbound(deps, inbound);
+          if (r.inFlight) inFlight = true; else result = r;
+        } catch (error) { log(error, 'WhatsApp message failed'); failed = true; }
+      }
+      // Not 200, so Meta redelivers: a failed message is retried, an in-flight one is re-checked after the other delivery finishes.
+      if (failed) return reply.code(500).send({error: {code: 'INTERNAL', message: 'Internal error'}});
+      if (inFlight) return reply.code(503).send({received: false, inFlight: true});
+      return reply.send({received: true, ...result});
+    });
+
+    // --- Dial ---
+    app.post('/webhooks/dial', unlimited, async (req, reply) => {
+      const valid = env.DIAL_WEBHOOK_SECRET
+        ? verifyDialSignature(req.rawBody, header(req, 'x-dial-signature'), header(req, 'x-dial-timestamp'), env.DIAL_WEBHOOK_SECRET)
+        : unsignedAllowed();
+      if (!valid) return reply.code(401).send(errorBody('INVALID_SIGNATURE', 'Invalid Dial webhook signature'));
+      const parsed = dialBody.safeParse(req.body);
+      if (!parsed.success) return reply.send({received: true, ignored: true});
+      const body = parsed.data;
+      if (body.type === 'webhook.ping') return reply.send({received: true, ping: 'pong'});
+      if (body.type !== 'message.received') return reply.send({received: true, ignored: true});
+      // Prefer the signed body id; the header is not covered by the signature.
+      const eventId = body.id ?? header(req, 'x-dial-event-id') ?? '';
+      if (!eventId) app.log.warn('Dial message without an event id; handled without dedupe');
+      const from = body.data?.from?.trim() ?? '';
+      const text = body.data?.body?.trim() ?? '';
+      if (!from || !text) return reply.send({received: true, skipped: true});
+      const result = await handleInbound(deps, {channel: 'dial', from, messageId: eventId, text});
+      if (result.inFlight) return reply.code(503).send({received: false, inFlight: true});
+      return reply.send({received: true, ...result});
+    });
+
+    // --- One-time prescription view (link sent to the confirmed pharmacy) ---
+    // GET only shows a button, so link previews and scanners that fetch URLs do not burn the single view; the POST does.
+    const rxParams = z.object({token: z.string().regex(/^[A-Za-z0-9_-]{43}$/)});
+    const rxHeaders = {'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow', 'referrer-policy': 'no-referrer'};
+    const rxLink = async (req: FastifyRequest) => {
+      const p = rxParams.safeParse(req.params);
+      if (!p.success) return undefined;
+      const tokenHash = createHash('sha256').update(p.data.token).digest('hex');
+      const link = await repository.getPrescriptionLink(tokenHash, Date.now());
+      return link && {link, tokenHash};
+    };
+    const rxGone = (reply: FastifyReply) => reply.code(410).headers(rxHeaders).type('text/plain').send('This prescription link has expired or was already opened.');
+    const rxLimit = {config: {rateLimit: {max: 20, timeWindow: '1 minute'}}};
+    app.get('/rx/:token', rxLimit, async (req, reply) => {
+      const found = await rxLink(req);
+      if (!found) return rxGone(reply);
+      return reply.headers(rxHeaders).type('text/html').send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Prescription</title><body style="font-family:sans-serif;max-width:32rem;margin:2rem auto;padding:0 1rem"><h1>Prescription for ${found.link.reservationId}</h1><p>This prescription opens <b>once</b>. Open it only when you are ready to check it. Always check the original at pickup.</p><form method="post"><button style="font-size:1.2rem;padding:.6rem 1.2rem">View prescription</button></form></body>`);
+    });
+    app.post('/rx/:token', rxLimit, async (req, reply) => {
+      const found = await rxLink(req);
+      if (!found || !messaging.downloadMedia) return rxGone(reply);
+      let media;
+      try { media = await messaging.downloadMedia(found.link.mediaId, 10 * 1024 * 1024); }
+      catch (error) {
+        if (error instanceof MediaTooLargeError) return rxGone(reply);
+        throw error;
+      }
+      // Raster images only: an SVG or HTML "image" could run script on this origin.
+      const type = /^image\/(jpeg|png|webp)$/.exec(media.mimeType.split(';')[0].trim().toLowerCase())?.[0];
+      if (!type) return rxGone(reply);
+      // Consumed after the download succeeds, so a WhatsApp hiccup does not burn the link; only one concurrent viewer wins.
+      if (!await repository.consumePrescriptionLink(found.tokenHash, Date.now())) return rxGone(reply);
+      return reply.headers({...rxHeaders, 'content-disposition': 'inline'}).type(type).send(Buffer.from(await media.body.arrayBuffer()));
+    });
+
+    // --- Public search API (contract: {customerId, latitude, longitude, medicines[]} -> {searchId, results}) ---
+    app.post('/searches', {config: {rateLimit: {max: 60, timeWindow: '1 minute'}}}, async (req, reply) => {
+      const p = z.object({customerId: z.string().min(1).max(100), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), medicines: z.array(z.string().min(1)).min(1).max(10)}).strict().safeParse(req.body);
+      if (!p.success) return fail(reply, 400, 'Invalid request');
+      return reply.send(await runSearch(repository, p.data));
+    });
+
+    // Reservations trigger outbound WhatsApp messages to pharmacies, so the HTTP entry is server-to-server (admin key).
+    app.post('/reservations', {preHandler: adminAuth}, async (req, reply) => {
+      const p = z.object({searchId: z.string().min(1), customerId: z.string().min(1), pharmacyId: z.string().min(1)}).strict().safeParse(req.body);
+      if (!p.success) return fail(reply, 400, 'Invalid request');
+      const {reservation} = await createReservation(repository, messaging, p.data, Date.now(), log);
+      return reply.code(201).send(reservation);
+    });
+
+    app.post('/pharmacy-requests/:id/respond', {preHandler: adminAuth}, async (req, reply) => {
+      const p = z.object({status: z.enum(['CONFIRMED', 'CANNOT_FULFILL'])}).safeParse(req.body);
+      if (!p.success) return fail(reply, 400, 'Use CONFIRMED or CANNOT_FULFILL');
+      const {id} = idParams.parse(req.params);
+      return reply.send(await respondToReservation(repository, messaging, id, p.data.status, Date.now(), log));
+    });
+
+    // --- Admin ---
+    app.get('/admin/analytics/overview', {preHandler: adminAuth}, async () => repository.overview());
+    app.get('/admin/analytics/leads', {preHandler: adminAuth}, async (req, reply) => {
+      const q = z.object({since: z.coerce.number().int().nonnegative().optional(), until: z.coerce.number().int().nonnegative().optional()}).safeParse(req.query);
+      if (!q.success) return fail(reply, 400, 'since and until must be epoch ms');
+      return repository.pharmacyLeads(q.data.since ?? Date.now() - 30 * 86_400_000, q.data.until);
+    });
+
+    app.get('/admin/pharmacies', {preHandler: adminAuth}, async () => repository.listPharmacies());
+    app.post('/admin/pharmacies', {preHandler: adminAuth}, async (req, reply) => {
+      const p = pharmacyFields.strict().safeParse(req.body);
+      if (!p.success) return fail(reply, 400, 'Invalid payload');
+      const phoneNumber = phone(p.data.phoneNumber);
+      if (await repository.findPharmacyByPhone(phoneNumber)) return fail(reply, 409, 'Phone number already registered');
+      // New pharmacies start on a free trial so they appear in search immediately.
+      const pharmacy = {id: randomUUID(), ...p.data, phoneNumber, searchRadiusKm: p.data.searchRadiusKm ?? 2, plan: p.data.plan ?? 'basic', active: true, subscriptionActiveUntil: Date.now() + env.TRIAL_DAYS * 86_400_000};
+      await repository.createPharmacy(pharmacy);
+      return reply.code(201).send(pharmacy);
+    });
+    app.patch('/admin/pharmacies/:id', {preHandler: adminAuth}, async (req, reply) => {
+      const p = pharmacyFields.extend({active: z.boolean(), subscriptionActiveUntil: z.number().int().nonnegative()}).partial().strict().safeParse(req.body);
+      if (!p.success || Object.keys(p.data).length === 0) return fail(reply, 400, 'Invalid payload');
+      const {id} = idParams.parse(req.params);
+      const patch = p.data.phoneNumber ? {...p.data, phoneNumber: phone(p.data.phoneNumber)} : p.data;
+      const updated = await repository.updatePharmacy(id, patch);
+      return updated ? reply.send(updated) : fail(reply, 404, 'Pharmacy not found');
+    });
+
+    app.get('/admin/medicines', {preHandler: adminAuth}, async () => repository.listMedicines());
+    app.post('/admin/medicines', {preHandler: adminAuth}, async (req, reply) => {
+      const p = z.object({brandName: z.string().min(1).max(100), genericName: z.string().max(100).optional(), strength: z.string().max(30).optional(), aliases: z.array(z.string().min(1).max(100)).max(20).default([]), requiresPrescription: z.boolean().default(false)}).strict().safeParse(req.body);
+      if (!p.success) return fail(reply, 400, 'Invalid payload');
+      const normalizedName = normalizeMedicine(p.data.brandName);
+      if ((await repository.listMedicines()).some(m => m.normalizedName === normalizedName)) return fail(reply, 409, 'Medicine already exists');
+      const medicine = {id: randomUUID(), ...p.data, normalizedName, active: true};
+      await repository.createMedicine(medicine);
+      return reply.code(201).send(medicine);
+    });
+
+    app.get('/pharmacies/:id/inventory', {preHandler: adminAuth}, async req => repository.listInventory(idParams.parse(req.params).id));
+    app.post('/pharmacies/:id/inventory', {preHandler: adminAuth}, async (req, reply) => {
+      const p = z.object({medicineId: z.string().min(1), status: z.enum(['IN_STOCK', 'OUT_OF_STOCK', 'UNKNOWN']), quantity: z.number().int().nonnegative().optional()}).strict().safeParse(req.body);
+      if (!p.success) return fail(reply, 400, 'Invalid inventory payload');
+      const {id: pharmacyId} = idParams.parse(req.params);
+      if (!await repository.getPharmacy(pharmacyId)) return fail(reply, 404, 'Pharmacy not found');
+      if (!(await repository.listMedicines()).some(m => m.id === p.data.medicineId)) return fail(reply, 404, 'Medicine not found');
+      return reply.send(await repository.upsertInventory({pharmacyId, ...p.data, lastConfirmedAt: Date.now()}));
+    });
+
+    // Bulk stock from a shop's billing software export: one "medicine,stock" row per line, stock = YES | NO | quantity.
+    // shortcut: plain comma split, no quoted fields; switch to a CSV parser if shops send names containing commas.
+    app.post('/pharmacies/:id/inventory/import', {preHandler: adminAuth}, async (req, reply) => {
+      if (typeof req.body !== 'string') return fail(reply, 400, 'Send text/csv');
+      const {id: pharmacyId} = idParams.parse(req.params);
+      if (!await repository.getPharmacy(pharmacyId)) return fail(reply, 404, 'Pharmacy not found');
+      const rows = req.body.split(/\r?\n/).map((line, i) => ({line: i + 1, cells: line.split(',').map(c => c.trim())})).filter(r => r.cells.some(Boolean));
+      if (rows.length > 5000) return fail(reply, 400, 'At most 5000 rows per upload');
+      const catalog = await repository.listMedicines();
+      const now = Date.now();
+      let updated = 0;
+      const rejected: {line: number; reason: string}[] = [];
+      for (const {line, cells: [name = '', value = '']} of rows) {
+        if (line === 1 && /^(medicine|name)$/i.test(name)) continue;
+        const stock = parseStock(value);
+        const medicine = name ? matchMedicine(name, catalog) : undefined;
+        if (!stock) { rejected.push({line, reason: 'stock must be YES, NO or a quantity'}); continue; }
+        if (!medicine) { rejected.push({line, reason: `medicine not recognised: ${name.slice(0, 60)}`}); continue; }
+        await repository.upsertInventory({pharmacyId, medicineId: medicine.id, ...stock, lastConfirmedAt: now});
+        updated++;
+      }
+      return reply.send({updated, rejected});
+    });
+
+  });
+
+  // Expire unanswered reservations (telling the customer to pick another pharmacy) and drop stale dedupe ids and sessions.
+  const sweeper = setInterval(() => {
+    const now = Date.now();
+    expireReservations(repository, messaging, now, log).catch(error => log(error, 'reservation expiry sweep failed'));
+    repository.pruneEphemeral(now).catch(error => log(error, 'ephemeral prune failed'));
+  }, 30_000);
+  sweeper.unref();
+  app.addHook('onClose', async () => clearInterval(sweeper));
+
+  return app;
 }

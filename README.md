@@ -1,58 +1,114 @@
-# Medicine Finder Backend
+# HealthOS: WhatsApp Medicine Finder
 
-Small Fastify modular-monolith pilot for WhatsApp-first nearby medicine search.
+Customers send a medicine name on WhatsApp and get the nearest pharmacies with confirmed stock. They reserve with one tap, and the pharmacy confirms by WhatsApp. Pharmacies pay a subscription to appear in results (see [docs/BUSINESS.md](docs/BUSINESS.md) and [docs/PHARMACY_ONBOARDING.md](docs/PHARMACY_ONBOARDING.md)).
 
-## Structure
+## Architecture
+
+Fastify modular monolith. All state goes through the async `Repository` interface (`src/modules/core/repository.ts`):
+
+- `PostgresRepository` (`src/infrastructure/db/`) when `DATABASE_URL` is set. Migrations in `db/` run on boot.
+- `MemoryRepository` for dev and tests only. Production refuses to start without `DATABASE_URL`.
+
+One contract suite (`test/unit/repository-contract.ts`) runs against both implementations, so they cannot drift.
 
 ```text
 src/
-  server.ts                 # process entrypoint
-  app/build-app.ts          # Fastify composition and HTTP wiring
-  config/env.ts             # environment-derived settings
-  common/errors.ts          # shared error vocabulary
-  modules/core/domain.ts    # entities and deterministic search primitives
-  modules/search/           # search boundary exports
-  modules/inventory/        # inventory boundary exports
-  modules/reservations/     # reservation boundary exports
-  modules/whatsapp/         # conversation boundary exports
-  infrastructure/messaging/ # mock and Meta Cloud providers
-  routes/                   # reserved for extracted route modules
+  server.ts                    # entrypoint: picks repository, runs migrations, graceful shutdown
+  app/build-app.ts             # HTTP routes, auth, webhook signature checks, expiry sweeper
+  config/env.ts                # env validation; production fails fast on missing secrets
+  modules/whatsapp/conversation.ts  # customer + pharmacy WhatsApp state machine
+  modules/search/              # medicine matching (brand/generic/typos) and nearby search
+  modules/reservations/        # reservation lifecycle: create, respond, expire, voice fallback
+  modules/core/                # domain types, repository interface, memory store, demo seed
+  infrastructure/db/           # Postgres repository, migrations, demo seed
+  infrastructure/messaging/    # Meta Cloud, Dial and mock providers; signature verification
 ```
 
-The supplied research report is a generic B2B SaaS planning template, not a medicine-domain specification. The code keeps its useful advice—modular boundaries, measurable pilots, privacy/security—without inventing project-management features that do not belong in this product.
+## WhatsApp flows
 
-```mermaid
-flowchart TD
-    C["Customer (WhatsApp)"] -->|1. Text Query e.g. Paracetamol| W["WhatsApp Cloud API"]
-    W -->|2. Webhook Event with X-Hub-Signature-256| A["Fastify API (App Router)"]
-    
-    subgraph ConversationEngine ["State Machine Loop"]
-        A --> StateCheck{"Customer Has Location?"}
-        StateCheck -->|No| RequestLocation["Prompt Customer for GPS Pin via WhatsApp"]
-        StateCheck -->|Yes| ExecSearch["Trigger Geospatial Search"]
-        RequestLocation -->|Customer sends location pin| UpdateLocation["Store Coordinates & ExecSearch"]
-    end
-    
-    subgraph Fulfilment ["Inventory & Radius Engine"]
-        ExecSearch --> Haversine["Geospatial Haversine Filter (<= 5km)"]
-        Haversine --> InventoryCheck["Match Pharmacy Stock & Operating Hours"]
-        InventoryCheck --> FormattedList["Assemble Top 3 Closest Pharmacies + Direct Call Link"]
-    end
-    
-    FormattedList --> SendWA["Outbound WhatsApp Response"]
-    SendWA --> C
-```
+**Customer**
 
-## Run
+| Send | Result |
+|---|---|
+| `Telma 40, Crocin` | Asks for location (first time), then lists the top 3 subscribed pharmacies with confirmed stock, distance, phone and map link |
+| location pin, or `22.5726, 88.3639` | Saves location; runs the pending search |
+| `1` / `2` / `3` | Reserves at that pharmacy; the pharmacy gets `YES MED-xxxxxx` / `NO MED-xxxxxx` buttons |
+| `HI` / `HELP` / `MENU` | Welcome and instructions |
+| `STOP` / `START` | Opt out / back in |
+
+**Pharmacy** (recognised by its registered phone number)
+
+| Send | Result |
+|---|---|
+| `YES` / `NO` (optionally with `MED-xxxxxx`) | Confirms or declines the latest pending reservation; the customer is notified |
+| `STOCK crocin 5` / `STOCK crocin YES` / `STOCK crocin NO` | Updates stock (quantity `0` = out of stock) |
+| `HELP` | Command list |
+
+If the WhatsApp alert to a pharmacy fails, the pharmacy gets a voice call (Dial provider). Reservations left unanswered expire after `RESERVATION_TTL_MINUTES`, and the customer is told.
+
+Webhooks are safe to retry. Message ids are deduplicated, and a message is marked processed only after every reply was sent. A failed results message rolls back its search and returns 500, so the provider retries it.
+
+## HTTP API
+
+Routes marked *admin* need the `x-admin-key: $ADMIN_API_KEY` header (required in production).
+
+| Route | Auth | Purpose |
+|---|---|---|
+| `GET /health`, `GET /ready` | none | Liveness; readiness (database reachable) |
+| `GET/POST /webhooks/whatsapp` | Meta verify token / `X-Hub-Signature-256` | Meta Cloud webhook |
+| `POST /webhooks/dial` | `X-Dial-Signature` | Dial webhook |
+| `POST /searches` | none | `{customerId, latitude, longitude, medicines[≤10]}` nearby search |
+| `POST /reservations` | admin | Create reservation from a search |
+| `POST /pharmacy-requests/:id/respond` | admin | `{status: CONFIRMED \| CANNOT_FULFILL}` |
+| `GET/POST /admin/pharmacies`, `PATCH /admin/pharmacies/:id` | admin | Onboard (starts a `TRIAL_DAYS` trial), edit, set `active` / `subscriptionActiveUntil` |
+| `GET/POST /admin/medicines` | admin | Medicine catalog |
+| `GET/POST /pharmacies/:id/inventory` | admin | Stock per pharmacy |
+| `GET /admin/analytics/overview` | admin | Searches, success rate, reservations |
+| `GET /admin/analytics/leads?since=<ms>` | admin | Leads per pharmacy (default last 30 days), the basis for billing |
+
+Only pharmacies with `active` and `subscriptionActiveUntil > now` appear in search results.
+
+## Run locally
 
 ```bash
-npm install
-npm run build
-npm test
-npm run dev
+pnpm install
+pnpm test            # unit + integration (Postgres tests use in-process PGlite)
+pnpm run typecheck
+pnpm run lint
+pnpm run dev         # in-memory store with demo data, mock WhatsApp provider
 ```
 
-`POST /searches` accepts `{customerId, latitude, longitude, medicines}`. `GET /health` and `/docs` are available. Set `WHATSAPP_PROVIDER=cloud` plus Meta credentials for production; default mock mode stores outbound messages in memory. Apply `db/001_init.sql` to PostgreSQL and use `docker compose up -d` for the local stack.
+With Postgres: `docker compose up -d` starts Postgres and the backend (mock provider). Or set `DATABASE_URL`, then run `pnpm run db:migrate && pnpm run db:seed`.
+
+## Deploy
+
+1. Build the image: `docker build -t healthos .` (runs as non-root `node`, `CMD node dist/src/server.js`).
+2. Provision managed PostgreSQL 16 and set `DATABASE_URL`. Migrations run on boot.
+3. Set `NODE_ENV=production`, `ADMIN_API_KEY`, and the provider secrets below. The server refuses to boot without them.
+4. Point the Meta or Dial webhook at `https://<host>/webhooks/whatsapp` or `/webhooks/dial`.
+5. Use `/ready` as the health check. `SIGTERM` closes the server gracefully.
+
+## Environment
+
+| Variable | Default | Notes |
+|---|---|---|
+| `NODE_ENV` | `development` | `production` enforces secrets and `DATABASE_URL` |
+| `PORT` | `3000` | |
+| `DATABASE_URL` | empty | Empty means the in-memory store (dev only) |
+| `ADMIN_API_KEY` | empty | Required in production |
+| `TRIAL_DAYS` | `14` | Free trial for new pharmacies |
+| `DEFAULT_SEARCH_RADIUS_KM` | `2` | Capped by each pharmacy's own radius |
+| `INVENTORY_FRESH_MINUTES` | `60` | Older stock confirmations are not shown |
+| `RESERVATION_TTL_MINUTES` | `15` | Pending reservations expire after this |
+| `WHATSAPP_PROVIDER` | `mock` | `mock`, `cloud` or `dial` |
+| `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET` | | Meta Cloud |
+| `DIAL_API_KEY`, `DIAL_WEBHOOK_SECRET`, `DIAL_PHONE_NUMBER`, `DIAL_BASE_URL` | | Dial |
+
+## Known limits
+
+- Meta only allows free-form messages within 24 hours of the user's last message. Pharmacy alerts outside that window need an approved message template.
+- There is no billing integration yet. Subscriptions are set with `PATCH /admin/pharmacies/:id`.
+- There is no rate limiting and no web dashboard.
 
 ## Messaging Providers
 
@@ -73,7 +129,7 @@ Dial gives an agent a real phone number with WhatsApp, SMS, and Voice set up dir
 - **Inbound Webhooks**:
   - **Headers**:
     - `X-Dial-Signature`: `t=<unix-seconds>,v1=<hex-hmac>` (also supports standalone `X-Dial-Signature: <hex>` with `X-Dial-Timestamp: <unix-seconds>`).
-    - `X-Dial-Event-ID`: Unique stable delivery ID for deduplication (`store.processedMessages`).
+    - `X-Dial-Event-ID`: Unique stable delivery ID for deduplication (processed-message table).
     - `X-Dial-Event-Type`: Event type (e.g., `message.received`, `webhook.ping`).
   - **Verification Scheme**: HMAC SHA-256 over `${timestamp}.${raw_request_body}` signed with webhook signing secret (`whsec_...`).
   - **Replay Protection**: Strict 300-second window (`Math.abs(Date.now() / 1000 - Number(t)) < 300`) with finite numeric validation.

@@ -1,5 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import {buildApp} from '../../src/app/build-app.js';
+import {MockMessagingProvider} from '../../src/infrastructure/messaging/providers.js';
 
 describe('search loop',()=>{
   it('returns full matches before partial',async()=>{
@@ -24,7 +25,8 @@ describe('search loop',()=>{
   }, 10000);
 
   it('handles dial inbound webhook and deduplication', async () => {
-    const app = buildApp();
+    const messaging = new MockMessagingProvider();
+    const app = buildApp({ messaging });
     await app.ready();
     const dialBody = {
       id: 'dial-evt-1',
@@ -44,7 +46,7 @@ describe('search loop',()=>{
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().received).toBe(true);
-    expect(res.json().location).toEqual({ latitude: 22.5726, longitude: 88.3639 });
+    expect(messaging.messages).toEqual([{ to: '+919876543210', text: 'Location received. Now send the medicine name.' }]);
 
     // Deduplication check
     const dupRes = await app.inject({
@@ -57,5 +59,6 @@ describe('search loop',()=>{
     });
     expect(dupRes.statusCode).toBe(200);
     expect(dupRes.json().deduplicated).toBe(true);
+    expect(messaging.messages).toHaveLength(1);
   }, 10000);
 });

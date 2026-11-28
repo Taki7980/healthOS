@@ -3,17 +3,35 @@ services:
     build: .
     ports: ["3000:3000"]
     environment:
+      NODE_ENV: development
       PORT: 3000
+      DATABASE_URL: postgres://medicine:medicine@postgres:5432/medicine_finder
       WHATSAPP_PROVIDER: mock
       WHATSAPP_VERIFY_TOKEN: change-me
-    depends_on: [postgres]
+      # Admin routes stay locked locally too; override with ADMIN_API_KEY in your shell.
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-local-admin-key}
+    restart: unless-stopped
+    # Least privilege: no writes outside /tmp, no Linux capabilities, no privilege escalation.
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      postgres:
+        condition: service_healthy
   postgres:
-    image: postgis/postgis:16-3.4
+    image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: medicine_finder
       POSTGRES_USER: medicine
       POSTGRES_PASSWORD: medicine
-    ports: ["5432:5432"]
+    # Loopback only: the database is never reachable from the LAN.
+    ports: ["127.0.0.1:5432:5432"]
     volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U medicine -d medicine_finder"]
+      interval: 5s
+      retries: 10
 volumes:
   pgdata:
