@@ -8,8 +8,8 @@ services:
       DATABASE_URL: postgres://medicine:medicine@postgres:5432/medicine_finder
       WHATSAPP_PROVIDER: mock
       WHATSAPP_VERIFY_TOKEN: change-me
-      # Admin routes stay locked locally too; override with ADMIN_API_KEY in your shell.
-      ADMIN_API_KEY: ${ADMIN_API_KEY:-local-admin-key}
+      # Admin routes stay locked unless a key is supplied in the shell.
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
     restart: unless-stopped
     # Least privilege: no writes outside /tmp, no Linux capabilities, no privilege escalation.
     read_only: true

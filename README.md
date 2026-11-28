@@ -50,7 +50,13 @@ Webhooks are safe to retry. Message ids are deduplicated, and a message is marke
 
 ## HTTP API
 
-Routes marked *admin* need the `x-admin-key: $ADMIN_API_KEY` header (required in production).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c74b761a6dad1ca9cf3cfc6dcd64348531a0ca527390555d25954d0031f32bd8 -->
+
+Routes marked *admin* require a configured `ADMIN_API_KEY` and the matching `x-admin-key` header, including in development. If the key is unset, these routes return 401. Public routes stay available.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 | Route | Auth | Purpose |
 |---|---|---|
@@ -78,7 +84,15 @@ pnpm run lint
 pnpm run dev         # in-memory store with demo data, mock WhatsApp provider
 ```
 
-With Postgres: `docker compose up -d` starts Postgres and the backend (mock provider). Or set `DATABASE_URL`, then run `pnpm run db:migrate && pnpm run db:seed`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:16f2a5ec97b0d4880934e230b33241906cbdac564c3a4a2c59ab6f4c4c7d6e07 -->
+
+To exercise admin routes locally, supply `ADMIN_API_KEY` to the server. To exercise inbound WhatsApp or Dial webhooks, set `WHATSAPP_APP_SECRET` or `DIAL_WEBHOOK_SECRET` and sign the requests. The mock provider still handles outbound messages locally.
+
+With Postgres: `docker compose up -d` starts Postgres and the backend (mock provider). Compose reads `ADMIN_API_KEY` from the shell if supplied. Or set `DATABASE_URL`, then run `pnpm run db:migrate && pnpm run db:seed`.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Deploy
 
@@ -133,7 +147,15 @@ Dial gives an agent a real phone number with WhatsApp, SMS, and Voice set up dir
     - `X-Dial-Event-Type`: Event type (e.g., `message.received`, `webhook.ping`).
   - **Verification Scheme**: HMAC SHA-256 over `${timestamp}.${raw_request_body}` signed with webhook signing secret (`whsec_...`).
   - **Replay Protection**: Strict 300-second window (`Math.abs(Date.now() / 1000 - Number(t)) < 300`) with finite numeric validation.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ca261a77f7727b0192ec3ed444c3eea755085709daea9b394bd10033446badc6 -->
+
   - **Retry Semantics**: Exponential backoff up to 6 delivery attempts on non-2xx responses. Handler uses atomic state rollback and post-send deduplication committing to prevent phantom side-effects across retry attempts.
+
+For authenticated requests, HealthOS uses the signed body ID to deduplicate retries. If the ID is missing, it deduplicates identical signed deliveries using the verified signature. To deduplicate a retry signed with a new timestamp, the event must have a stable signed body ID.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### 2. Connect WhatsApp Cloud API (`WHATSAPP_PROVIDER=cloud`)
 

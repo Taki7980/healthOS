@@ -37,6 +37,25 @@ describe('hardening: prescriptions, freshness, races, CSV import, rate limit', (
     await app.close();
   });
 
+  it('keeps development admin routes and unsigned WhatsApp webhooks closed by default', async () => {
+    Object.assign(env, { NODE_ENV: 'development', ADMIN_API_KEY: undefined });
+    expect((await app.inject({ url: '/admin/pharmacies' })).statusCode).toBe(401);
+    expect((await wa(CUSTOMER, text('HELP'))).statusCode).toBe(401);
+    expect((await app.inject({ url: '/health' })).statusCode).toBe(200);
+    env.ADMIN_API_KEY = KEY;
+    expect((await app.inject({ url: '/admin/pharmacies', headers: { 'x-admin-key': KEY } })).statusCode).toBe(200);
+  });
+
+  it('rejects more than ten medicines without persisting a search', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/searches',
+      payload: { customerId: CUSTOMER, ...KOLKATA, medicines: Array(11).fill('Telma 40') },
+    });
+    expect(response.statusCode).toBe(400);
+    expect((await repository.overview()).searches).toBe(0);
+  });
+
   it('tells the customer which medicines need a prescription and how fresh the stock is', async () => {
     await wa(CUSTOMER, text('Telma 40, Ecosprin 75, xyzzy'));
     await wa(CUSTOMER, { type: 'location', location: KOLKATA });

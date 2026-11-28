@@ -16,7 +16,7 @@ import {createReservation, expireReservations, respondToReservation} from '../mo
 import {handleInbound, type Inbound} from '../modules/whatsapp/conversation.js';
 import {SarvamSpeechProvider, type SpeechProvider} from '../infrastructure/speech/speech.js';
 import {MediaTooLargeError, MockMessagingProvider, WhatsAppCloudProvider, DialMessagingProvider, type MessagingProvider} from '../infrastructure/messaging/providers.js';
-import {verifyDialSignature, verifyMetaSignature} from '../infrastructure/messaging/signatures.js';
+import {verifiedDialSignature, verifyMetaSignature} from '../infrastructure/messaging/signatures.js';
 import {env} from '../config/env.js';
 import {errorBody, type ErrorCode} from '../common/errors.js';
 
@@ -46,8 +46,8 @@ const header = (req: FastifyRequest, name: string) => {
   const value = req.headers[name];
   return typeof value === 'string' ? value : undefined;
 };
-// Unsigned webhooks are tolerated only outside production (env.ts refuses to boot production without the secret).
-const unsignedAllowed = () => env.NODE_ENV !== 'production';
+// Allow unsigned fixtures only in the test environment.
+const unsignedAllowed = () => env.NODE_ENV === 'test';
 const phone = (value: string) => `+${value.replace(/\D/g, '')}`;
 
 const idParams = z.object({id: z.string().min(1)});
@@ -85,8 +85,10 @@ const dialBody = z.object({
 export function buildApp(options: BuildAppOptions = {}) {
   const repository = options.repository ?? new MemoryRepository();
   const messaging = options.messaging ?? defaultMessaging();
-  // Request logs drop the query string: the Meta verify call carries hub.verify_token there.
-  const logger = env.NODE_ENV !== 'test' && {serializers: {req: (req: {method?: string; url?: string; ip?: string}) => ({method: req.method, url: req.url?.split('?')[0], remoteAddress: req.ip})}};
+  // Log the route pattern instead of a URL that can contain secrets or tokens.
+  const logger = env.NODE_ENV !== 'test' && {serializers: {req: (req: FastifyRequest) => ({
+    method: req.method, route: req.routeOptions?.url, remoteAddress: req.ip,
+  })}};
   const app = Fastify({logger, bodyLimit: 1024 * 1024, trustProxy: env.TRUST_PROXY});
   const log = (error: unknown, message: string) => app.log.error({err: error}, message);
   const speech = options.speech ?? (env.SARVAM_API_KEY ? new SarvamSpeechProvider(env.SARVAM_API_KEY) : undefined);
@@ -110,9 +112,9 @@ export function buildApp(options: BuildAppOptions = {}) {
   });
 
   const adminAuth = async (req: FastifyRequest, reply: FastifyReply) => {
-    if (!env.ADMIN_API_KEY) return; // dev only; env.ts requires a key in production
+    if (!env.ADMIN_API_KEY && env.NODE_ENV === 'test') return;
     const given = header(req, 'x-admin-key');
-    if (!given || !sameSecret(given, env.ADMIN_API_KEY)) return fail(reply, 401, 'Unauthorized');
+    if (!env.ADMIN_API_KEY || !given || !sameSecret(given, env.ADMIN_API_KEY)) return fail(reply, 401, 'Unauthorized');
   };
 
   // Per client IP; behind a load balancer set TRUST_PROXY=true or every user shares the proxy's IP.
@@ -165,17 +167,20 @@ export function buildApp(options: BuildAppOptions = {}) {
 
     // --- Dial ---
     app.post('/webhooks/dial', unlimited, async (req, reply) => {
-      const valid = env.DIAL_WEBHOOK_SECRET
-        ? verifyDialSignature(req.rawBody, header(req, 'x-dial-signature'), header(req, 'x-dial-timestamp'), env.DIAL_WEBHOOK_SECRET)
-        : unsignedAllowed();
+      const signature = env.DIAL_WEBHOOK_SECRET
+        ? verifiedDialSignature(req.rawBody, header(req, 'x-dial-signature'), header(req, 'x-dial-timestamp'), env.DIAL_WEBHOOK_SECRET)
+        : undefined;
+      const valid = env.DIAL_WEBHOOK_SECRET ? Boolean(signature) : unsignedAllowed();
       if (!valid) return reply.code(401).send(errorBody('INVALID_SIGNATURE', 'Invalid Dial webhook signature'));
       const parsed = dialBody.safeParse(req.body);
       if (!parsed.success) return reply.send({received: true, ignored: true});
       const body = parsed.data;
       if (body.type === 'webhook.ping') return reply.send({received: true, ping: 'pong'});
       if (body.type !== 'message.received') return reply.send({received: true, ignored: true});
-      // Prefer the signed body id; the header is not covered by the signature.
-      const eventId = body.id ?? header(req, 'x-dial-event-id') ?? '';
+      // Only trust identities covered by the signature on authenticated deliveries.
+      const eventId = body.id || (signature
+        ? `dial-hmac:${createHash('sha256').update(signature).digest('hex')}`
+        : header(req, 'x-dial-event-id') ?? '');
       if (!eventId) app.log.warn('Dial message without an event id; handled without dedupe');
       const from = body.data?.from?.trim() ?? '';
       const text = body.data?.body?.trim() ?? '';
@@ -222,6 +227,9 @@ export function buildApp(options: BuildAppOptions = {}) {
 
     // --- Public search API (contract: {customerId, latitude, longitude, medicines[]} -> {searchId, results}) ---
     app.post('/searches', {config: {rateLimit: {max: 60, timeWindow: '1 minute'}}}, async (req, reply) => {
+      // Check collection size before the validator visits individual items.
+      const medicines = (req.body as {medicines?: unknown} | null)?.medicines;
+      if (Array.isArray(medicines) && medicines.length > 10) return fail(reply, 400, 'Invalid request');
       const p = z.object({customerId: z.string().min(1).max(100), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), medicines: z.array(z.string().min(1)).min(1).max(10)}).strict().safeParse(req.body);
       if (!p.success) return fail(reply, 400, 'Invalid request');
       return reply.send(await runSearch(repository, p.data));
