@@ -18,14 +18,14 @@ export function verifyMetaSignature(rawBody: string | undefined, signatureHeader
 }
 
 // Dial: `X-Dial-Signature: t=<unix>,v1=<hex>` or bare `<hex>` with `X-Dial-Timestamp`. HMAC over `${t}.${rawBody}`.
-export function verifyDialSignature(
+export function verifiedDialSignature(
   rawBody: string | undefined,
   signatureHeader: string | undefined,
   timestampHeader: string | undefined,
   secret: string,
   nowMs = Date.now()
-): boolean {
-  if (!signatureHeader || typeof rawBody !== 'string') return false;
+): string | undefined {
+  if (!signatureHeader || typeof rawBody !== 'string') return undefined;
   let timestamp: string | undefined;
   let signatureHex: string | undefined;
   if (signatureHeader.includes('=')) {
@@ -40,9 +40,12 @@ export function verifyDialSignature(
     timestamp = timestampHeader?.trim();
     signatureHex = signatureHeader.trim();
   }
-  if (!signatureHex || !timestamp || !UNIX_SECONDS.test(timestamp)) return false;
+  if (!signatureHex || !timestamp || !UNIX_SECONDS.test(timestamp)) return undefined;
   const skewSeconds = Math.abs(nowMs / 1000 - Number(timestamp));
-  if (skewSeconds >= MAX_SKEW_SECONDS) return false;
+  if (skewSeconds >= MAX_SKEW_SECONDS) return undefined;
   const expected = createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');
-  return safeHexEqual(signatureHex, expected);
+  return safeHexEqual(signatureHex, expected) ? expected : undefined;
 }
+
+export const verifyDialSignature = (...args: Parameters<typeof verifiedDialSignature>): boolean =>
+  verifiedDialSignature(...args) !== undefined;

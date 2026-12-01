@@ -267,7 +267,7 @@ describe('Dial Webhook & Voice Integration Tests', () => {
       expect(res.json().error.code).toBe('INVALID_SIGNATURE');
     });
 
-    it('allows unsigned request in non-production when DIAL_WEBHOOK_SECRET is unset', async () => {
+    it('rejects unsigned requests in development when DIAL_WEBHOOK_SECRET is unset', async () => {
       (env as any).DIAL_WEBHOOK_SECRET = undefined;
       (env as any).NODE_ENV = 'development';
 
@@ -277,8 +277,8 @@ describe('Dial Webhook & Voice Integration Tests', () => {
         payload: { type: 'webhook.ping' },
       });
 
-      expect(res.statusCode).toBe(200);
-      expect(res.json()).toEqual({ received: true, ping: 'pong' });
+      expect(res.statusCode).toBe(401);
+      expect(res.json().error.code).toBe('INVALID_SIGNATURE');
     });
   });
 
@@ -411,6 +411,30 @@ describe('Dial Webhook & Voice Integration Tests', () => {
       });
       expect(dupRes.statusCode).toBe(200);
       expect(dupRes.json()).toEqual({ received: true, deduplicated: true });
+    });
+
+    it('deduplicates a signed delivery without a body ID', async () => {
+      env.DIAL_WEBHOOK_SECRET = 'unit-test-secret';
+      const payload = JSON.stringify({ type: 'message.received', data: { from: '+919111222333', body: 'HELLO' } });
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = computeDialSignature(env.DIAL_WEBHOOK_SECRET, timestamp, payload);
+      const deliver = (eventId: string) => app.inject({
+        method: 'POST',
+        url: '/webhooks/dial',
+        headers: {
+          'content-type': 'application/json',
+          'x-dial-signature': `t=${timestamp},v1=${signature}`,
+          'x-dial-event-id': eventId,
+        },
+        payload,
+      });
+
+      const first = await deliver('first');
+      expect(first.statusCode).toBe(200);
+      expect(first.json().deduplicated).toBeUndefined();
+      const duplicate = await deliver('second');
+      expect(duplicate.statusCode).toBe(200);
+      expect(duplicate.json().deduplicated).toBe(true);
     });
 
     it('deduplicates based on body.id when x-dial-event-id header is absent', async () => {
