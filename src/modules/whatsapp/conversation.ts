@@ -4,7 +4,7 @@ import type {CustomerSession, Medicine, Pharmacy} from '../core/domain.js';
 import {MediaTooLargeError, type MessagingProvider} from '../../infrastructure/messaging/providers.js';
 import type {SpeechProvider} from '../../infrastructure/speech/speech.js';
 import {env} from '../../config/env.js';
-import {matchMedicine} from '../search/match.js';
+import {getMedicineMatcher, matchMedicine} from '../search/match.js';
 import {parseStock} from '../inventory/stock.js';
 import {runSearch} from '../search/service.js';
 import {createReservation, PHARMACY_UNREACHABLE, prescriptionsEnabled, respondToReservation} from '../reservations/service.js';
@@ -29,16 +29,28 @@ const QUESTION = /\?|\b(what|how|why|when|which|who|where|can|should|is|are|kya|
 const sentenceLike = (text: string) => QUESTION.test(text) || (!/[\n,]/.test(text) && text.split(/\s+/).length >= 5);
 
 // Catalog medicines named anywhere in free text ("I need telma 40 and crocin"): longest phrase first, each word used once.
-// shortcut: n-gram scan over the first 30 words with matchMedicine per phrase; move to a token index if the catalog grows past a few thousand.
 export function extractMedicines(text: string, catalog: Medicine[]): string[] {
   const words = text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean).slice(0, 30);
+  const matcher = getMedicineMatcher(catalog);
   const found = new Set<string>();
   for (let i = 0; i < words.length;) {
-    const hit = [3, 2, 1].map(n => words.slice(i, i + n)).find(phrase => phrase.join('').length >= 3 && matchMedicine(phrase.join(' '), catalog));
-    if (!hit) { i++; continue; }
-    const medicine = matchMedicine(hit.join(' '), catalog);
-    if (medicine) found.add(medicine.brandName);
-    i += hit.length;
+    const maxN = Math.min(3, words.length - i);
+    let matched: Medicine | undefined;
+    let step = 1;
+    for (let n = maxN; n >= 1; n--) {
+      const phrase = words.slice(i, i + n);
+      let charLen = 0;
+      for (const w of phrase) charLen += w.length;
+      if (charLen < 3) continue;
+      const hit = matcher.match(phrase.join(' '));
+      if (hit) {
+        matched = hit;
+        step = n;
+        break;
+      }
+    }
+    if (matched) found.add(matched.brandName);
+    i += step;
   }
   return [...found];
 }
@@ -70,8 +82,8 @@ async function respond(deps: ConversationDeps, inbound: Inbound, now: number): P
   let text = (inbound.text ?? '').trim();
 
   // Meta sends `from` as bare digits; pharmacies are stored as +<digits>.
-  const digits = from.replace(/\D/g, '');
-  const pharmacy = await repo.findPharmacyByPhone(`+${digits}`) ?? await repo.findPharmacyByPhone(from);
+  const normalizedPhone = `+${from.replace(/\D/g, '')}`;
+  const pharmacy = await repo.findPharmacyByPhone(normalizedPhone) ?? (from !== normalizedPhone ? await repo.findPharmacyByPhone(from) : undefined);
   if (pharmacy) {
     await handlePharmacy(deps, pharmacy, from, text, now);
     return {};

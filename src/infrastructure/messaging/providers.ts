@@ -19,7 +19,7 @@ export class MediaTooLargeError extends Error {
 const REQUEST_TIMEOUT_MS = 10_000;
 
 // Meta limits count characters; slicing by code point avoids splitting surrogate pairs (emoji).
-const clip = (text: string, max: number) => Array.from(text).slice(0, max).join('');
+const clip = (text: string, max: number) => (text.length <= max ? text : Array.from(text).slice(0, max).join(''));
 
 export class MockMessagingProvider implements MessagingProvider {
   messages: { to: string; text: string }[] = [];

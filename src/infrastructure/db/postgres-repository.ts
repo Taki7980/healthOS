@@ -104,6 +104,25 @@ export class PostgresRepository implements Repository {
     return (await this.db.query<MedicineRow>('SELECT * FROM medicines ORDER BY id')).rows.map(toMedicine);
   }
 
+  async getMedicine(id: string): Promise<Medicine | undefined> {
+    const { rows } = await this.db.query<MedicineRow>('SELECT * FROM medicines WHERE id = $1', [id]);
+    return rows[0] && toMedicine(rows[0]);
+  }
+
+  async getMedicineByNormalizedName(normalizedName: string): Promise<Medicine | undefined> {
+    const { rows } = await this.db.query<MedicineRow>('SELECT * FROM medicines WHERE normalized_name = $1', [normalizedName]);
+    return rows[0] && toMedicine(rows[0]);
+  }
+
+  async hasPrescriptionRequired(medicineIds: string[]): Promise<boolean> {
+    if (!medicineIds.length) return false;
+    const { rows } = await this.db.query<{ exists: boolean }>(
+      'SELECT EXISTS(SELECT 1 FROM medicines WHERE id = ANY($1::text[]) AND requires_prescription) AS exists',
+      [medicineIds],
+    );
+    return Boolean(rows[0]?.exists);
+  }
+
   async createMedicine(m: Medicine): Promise<void> {
     await this.db.query(
       'INSERT INTO medicines (id, brand_name, generic_name, strength, normalized_name, aliases, active, requires_prescription) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
@@ -117,6 +136,7 @@ export class PostgresRepository implements Repository {
   }
 
   async findInventory(pharmacyIds: string[], medicineIds: string[]): Promise<Inventory[]> {
+    if (!pharmacyIds.length || !medicineIds.length) return [];
     const { rows } = await this.db.query<InventoryRow>(
       'SELECT * FROM pharmacy_inventory WHERE pharmacy_id = ANY($1::text[]) AND medicine_id = ANY($2::text[])',
       [pharmacyIds, medicineIds],
@@ -134,6 +154,33 @@ export class PostgresRepository implements Repository {
       [row.pharmacyId, row.medicineId, row.status, nul(row.quantity), row.lastConfirmedAt],
     );
     return toInventory(rows[0]);
+  }
+
+  async upsertInventoryBatch(rows: { pharmacyId: string; medicineId: string; status: Availability; quantity?: number; lastConfirmedAt: number }[]): Promise<void> {
+    if (!rows.length) return;
+    // Deduplicate by (pharmacyId, medicineId) keeping the last row so ON CONFLICT DO UPDATE never hits the same key twice in one statement.
+    const deduped = new Map<string, { pharmacyId: string; medicineId: string; status: Availability; quantity?: number; lastConfirmedAt: number }>();
+    for (const r of rows) deduped.set(`${r.pharmacyId}\0${r.medicineId}`, r);
+    const pharmacyIds: string[] = [];
+    const medicineIds: string[] = [];
+    const statuses: Availability[] = [];
+    const quantities: (number | null)[] = [];
+    const confirmedAt: number[] = [];
+    for (const r of deduped.values()) {
+      pharmacyIds.push(r.pharmacyId);
+      medicineIds.push(r.medicineId);
+      statuses.push(r.status);
+      quantities.push(nul(r.quantity));
+      confirmedAt.push(r.lastConfirmedAt);
+    }
+    await this.db.query(
+      `INSERT INTO pharmacy_inventory (pharmacy_id, medicine_id, status, quantity, last_confirmed_at)
+       SELECT u.pharmacy_id, u.medicine_id, u.status, u.quantity, to_timestamp(u.confirmed_ms / 1000)
+       FROM unnest($1::text[], $2::text[], $3::text[], $4::int[], $5::float8[]) AS u(pharmacy_id, medicine_id, status, quantity, confirmed_ms)
+       ON CONFLICT (pharmacy_id, medicine_id) DO UPDATE SET
+         status = EXCLUDED.status, quantity = EXCLUDED.quantity, last_confirmed_at = EXCLUDED.last_confirmed_at`,
+      [pharmacyIds, medicineIds, statuses, quantities, confirmedAt],
+    );
   }
 
   async createSearch(s: Search): Promise<void> {
@@ -273,19 +320,27 @@ export class PostgresRepository implements Repository {
   }
 
   async pruneEphemeral(now: number): Promise<void> {
-    await this.db.query(`DELETE FROM processed_messages WHERE processed_at < ${TS('$1')}`, [now - PROCESSED_MESSAGE_TTL_MS]);
-    await this.db.query(`DELETE FROM customer_sessions WHERE last_seen < ${TS('$1')}`, [now - SESSION_TTL_MS]);
-    await this.db.query(`DELETE FROM prescription_links WHERE expires_at <= ${TS('$1')}`, [now]);
+    await Promise.all([
+      this.db.query(`DELETE FROM processed_messages WHERE processed_at < ${TS('$1')}`, [now - PROCESSED_MESSAGE_TTL_MS]),
+      this.db.query(`DELETE FROM customer_sessions WHERE last_seen < ${TS('$1')}`, [now - SESSION_TTL_MS]),
+      this.db.query(`DELETE FROM prescription_links WHERE expires_at <= ${TS('$1')}`, [now]),
+    ]);
   }
 
   async overview(): Promise<Overview> {
     const { rows } = await this.db.query<{ searches: number; unique_customers: number; successful_searches: number; reservations: number; completed_reservations: number }>(
-      `SELECT
-         (SELECT count(*)::int FROM searches) AS searches,
-         (SELECT count(DISTINCT customer_id)::int FROM searches) AS unique_customers,
-         (SELECT count(*)::int FROM searches WHERE status = 'RESULTS_AVAILABLE') AS successful_searches,
-         (SELECT count(*)::int FROM reservations) AS reservations,
-         (SELECT count(*)::int FROM reservations WHERE status = 'CONFIRMED') AS completed_reservations`,
+      `SELECT s.searches, s.unique_customers, s.successful_searches, r.reservations, r.completed_reservations
+       FROM (
+         SELECT count(*)::int AS searches,
+                count(DISTINCT customer_id)::int AS unique_customers,
+                count(*) FILTER (WHERE status = 'RESULTS_AVAILABLE')::int AS successful_searches
+         FROM searches
+       ) s,
+       (
+         SELECT count(*)::int AS reservations,
+                count(*) FILTER (WHERE status = 'CONFIRMED')::int AS completed_reservations
+         FROM reservations
+       ) r`,
     );
     const r = rows[0];
     return {
@@ -312,17 +367,23 @@ export class PostgresRepository implements Repository {
   }
 
   async demandNear(pharmacyId: string, since: number, limit: number): Promise<{ medicineId: string; brandName: string; customers: number }[]> {
-    // Haversine in SQL, same formula as distanceKm, so both stores agree at the radius edge.
+    // Filter searches by bounding box and Haversine before LATERAL jsonb expansion, and bind $1 directly for inventory PK lookup.
     const { rows } = await this.db.query<{ medicine_id: string; brand_name: string; customers: number }>(
-      `SELECT m.id AS medicine_id, m.brand_name, count(DISTINCT s.customer_id)::int AS customers
-       FROM pharmacies p
-       JOIN searches s ON s.created_at >= ${TS('$2')}
-       CROSS JOIN LATERAL jsonb_array_elements(s.items) AS item
+      `SELECT m.id AS medicine_id, m.brand_name, count(DISTINCT ns.customer_id)::int AS customers
+       FROM (
+         SELECT s.customer_id, s.items
+         FROM pharmacies p
+         JOIN searches s ON s.created_at >= ${TS('$2')}
+           AND s.latitude BETWEEN p.latitude - (p.search_radius_km / 111.0) AND p.latitude + (p.search_radius_km / 111.0)
+           AND s.longitude BETWEEN p.longitude - least(180.0, p.search_radius_km / greatest(0.0001, 111.0 * cos(radians(p.latitude))))
+                               AND p.longitude + least(180.0, p.search_radius_km / greatest(0.0001, 111.0 * cos(radians(p.latitude))))
+         WHERE p.id = $1
+           AND 2 * 6371 * asin(sqrt(power(sin(radians(s.latitude - p.latitude) / 2), 2)
+               + cos(radians(p.latitude)) * cos(radians(s.latitude)) * power(sin(radians(s.longitude - p.longitude) / 2), 2))) <= p.search_radius_km
+       ) ns
+       CROSS JOIN LATERAL jsonb_array_elements(ns.items) AS item
        JOIN medicines m ON m.id = item->>'medicineId'
-       WHERE p.id = $1
-         AND 2 * 6371 * asin(sqrt(power(sin(radians(s.latitude - p.latitude) / 2), 2)
-             + cos(radians(p.latitude)) * cos(radians(s.latitude)) * power(sin(radians(s.longitude - p.longitude) / 2), 2))) <= p.search_radius_km
-         AND NOT EXISTS (SELECT 1 FROM pharmacy_inventory i WHERE i.pharmacy_id = p.id AND i.medicine_id = m.id AND i.status = 'IN_STOCK')
+       WHERE NOT EXISTS (SELECT 1 FROM pharmacy_inventory i WHERE i.pharmacy_id = $1 AND i.medicine_id = m.id AND i.status = 'IN_STOCK')
        GROUP BY m.id, m.brand_name
        ORDER BY customers DESC, m.brand_name
        LIMIT $3`,

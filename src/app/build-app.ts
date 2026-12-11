@@ -10,7 +10,7 @@ import {normalizeMedicine} from '../modules/core/domain.js';
 import type {Repository} from '../modules/core/repository.js';
 import {MemoryRepository} from '../modules/core/memory-repository.js';
 import {runSearch} from '../modules/search/service.js';
-import {matchMedicine} from '../modules/search/match.js';
+import {createMedicineMatcher} from '../modules/search/match.js';
 import {parseStock} from '../modules/inventory/stock.js';
 import {createReservation, expireReservations, respondToReservation} from '../modules/reservations/service.js';
 import {handleInbound, type Inbound} from '../modules/whatsapp/conversation.js';
@@ -81,6 +81,29 @@ const dialBody = z.object({
   type: z.string().optional(),
   data: z.object({from: z.string().optional(), body: z.string().optional()}).passthrough().optional(),
 }).passthrough();
+
+const searchBody = z.object({
+  customerId: z.string().min(1).max(100),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  medicines: z.array(z.string().min(1)).min(1).max(10),
+}).strict();
+const reservationBody = z.object({searchId: z.string().min(1), customerId: z.string().min(1), pharmacyId: z.string().min(1)}).strict();
+const respondBody = z.object({status: z.enum(['CONFIRMED', 'CANNOT_FULFILL'])});
+const leadsQuery = z.object({since: z.coerce.number().int().nonnegative().optional(), until: z.coerce.number().int().nonnegative().optional()});
+const pharmacyPatchBody = pharmacyFields.extend({active: z.boolean(), subscriptionActiveUntil: z.number().int().nonnegative()}).partial().strict();
+const medicineBody = z.object({
+  brandName: z.string().min(1).max(100),
+  genericName: z.string().max(100).optional(),
+  strength: z.string().max(30).optional(),
+  aliases: z.array(z.string().min(1).max(100)).max(20).default([]),
+  requiresPrescription: z.boolean().default(false),
+}).strict();
+const inventoryBody = z.object({
+  medicineId: z.string().min(1),
+  status: z.enum(['IN_STOCK', 'OUT_OF_STOCK', 'UNKNOWN']),
+  quantity: z.number().int().nonnegative().optional(),
+}).strict();
 
 export function buildApp(options: BuildAppOptions = {}) {
   const repository = options.repository ?? new MemoryRepository();
@@ -230,21 +253,21 @@ export function buildApp(options: BuildAppOptions = {}) {
       // Check collection size before the validator visits individual items.
       const medicines = (req.body as {medicines?: unknown} | null)?.medicines;
       if (Array.isArray(medicines) && medicines.length > 10) return fail(reply, 400, 'Invalid request');
-      const p = z.object({customerId: z.string().min(1).max(100), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), medicines: z.array(z.string().min(1)).min(1).max(10)}).strict().safeParse(req.body);
+      const p = searchBody.safeParse(req.body);
       if (!p.success) return fail(reply, 400, 'Invalid request');
       return reply.send(await runSearch(repository, p.data));
     });
 
     // Reservations trigger outbound WhatsApp messages to pharmacies, so the HTTP entry is server-to-server (admin key).
     app.post('/reservations', {preHandler: adminAuth}, async (req, reply) => {
-      const p = z.object({searchId: z.string().min(1), customerId: z.string().min(1), pharmacyId: z.string().min(1)}).strict().safeParse(req.body);
+      const p = reservationBody.safeParse(req.body);
       if (!p.success) return fail(reply, 400, 'Invalid request');
       const {reservation} = await createReservation(repository, messaging, p.data, Date.now(), log);
       return reply.code(201).send(reservation);
     });
 
     app.post('/pharmacy-requests/:id/respond', {preHandler: adminAuth}, async (req, reply) => {
-      const p = z.object({status: z.enum(['CONFIRMED', 'CANNOT_FULFILL'])}).safeParse(req.body);
+      const p = respondBody.safeParse(req.body);
       if (!p.success) return fail(reply, 400, 'Use CONFIRMED or CANNOT_FULFILL');
       const {id} = idParams.parse(req.params);
       return reply.send(await respondToReservation(repository, messaging, id, p.data.status, Date.now(), log));
@@ -253,7 +276,7 @@ export function buildApp(options: BuildAppOptions = {}) {
     // --- Admin ---
     app.get('/admin/analytics/overview', {preHandler: adminAuth}, async () => repository.overview());
     app.get('/admin/analytics/leads', {preHandler: adminAuth}, async (req, reply) => {
-      const q = z.object({since: z.coerce.number().int().nonnegative().optional(), until: z.coerce.number().int().nonnegative().optional()}).safeParse(req.query);
+      const q = leadsQuery.safeParse(req.query);
       if (!q.success) return fail(reply, 400, 'since and until must be epoch ms');
       return repository.pharmacyLeads(q.data.since ?? Date.now() - 30 * 86_400_000, q.data.until);
     });
@@ -270,7 +293,7 @@ export function buildApp(options: BuildAppOptions = {}) {
       return reply.code(201).send(pharmacy);
     });
     app.patch('/admin/pharmacies/:id', {preHandler: adminAuth}, async (req, reply) => {
-      const p = pharmacyFields.extend({active: z.boolean(), subscriptionActiveUntil: z.number().int().nonnegative()}).partial().strict().safeParse(req.body);
+      const p = pharmacyPatchBody.safeParse(req.body);
       if (!p.success || Object.keys(p.data).length === 0) return fail(reply, 400, 'Invalid payload');
       const {id} = idParams.parse(req.params);
       const patch = p.data.phoneNumber ? {...p.data, phoneNumber: phone(p.data.phoneNumber)} : p.data;
@@ -280,10 +303,10 @@ export function buildApp(options: BuildAppOptions = {}) {
 
     app.get('/admin/medicines', {preHandler: adminAuth}, async () => repository.listMedicines());
     app.post('/admin/medicines', {preHandler: adminAuth}, async (req, reply) => {
-      const p = z.object({brandName: z.string().min(1).max(100), genericName: z.string().max(100).optional(), strength: z.string().max(30).optional(), aliases: z.array(z.string().min(1).max(100)).max(20).default([]), requiresPrescription: z.boolean().default(false)}).strict().safeParse(req.body);
+      const p = medicineBody.safeParse(req.body);
       if (!p.success) return fail(reply, 400, 'Invalid payload');
       const normalizedName = normalizeMedicine(p.data.brandName);
-      if ((await repository.listMedicines()).some(m => m.normalizedName === normalizedName)) return fail(reply, 409, 'Medicine already exists');
+      if (await repository.getMedicineByNormalizedName(normalizedName)) return fail(reply, 409, 'Medicine already exists');
       const medicine = {id: randomUUID(), ...p.data, normalizedName, active: true};
       await repository.createMedicine(medicine);
       return reply.code(201).send(medicine);
@@ -291,11 +314,12 @@ export function buildApp(options: BuildAppOptions = {}) {
 
     app.get('/pharmacies/:id/inventory', {preHandler: adminAuth}, async req => repository.listInventory(idParams.parse(req.params).id));
     app.post('/pharmacies/:id/inventory', {preHandler: adminAuth}, async (req, reply) => {
-      const p = z.object({medicineId: z.string().min(1), status: z.enum(['IN_STOCK', 'OUT_OF_STOCK', 'UNKNOWN']), quantity: z.number().int().nonnegative().optional()}).strict().safeParse(req.body);
+      const p = inventoryBody.safeParse(req.body);
       if (!p.success) return fail(reply, 400, 'Invalid inventory payload');
       const {id: pharmacyId} = idParams.parse(req.params);
-      if (!await repository.getPharmacy(pharmacyId)) return fail(reply, 404, 'Pharmacy not found');
-      if (!(await repository.listMedicines()).some(m => m.id === p.data.medicineId)) return fail(reply, 404, 'Medicine not found');
+      const [pharmacy, medicine] = await Promise.all([repository.getPharmacy(pharmacyId), repository.getMedicine(p.data.medicineId)]);
+      if (!pharmacy) return fail(reply, 404, 'Pharmacy not found');
+      if (!medicine) return fail(reply, 404, 'Medicine not found');
       return reply.send(await repository.upsertInventory({pharmacyId, ...p.data, lastConfirmedAt: Date.now()}));
     });
 
@@ -304,32 +328,38 @@ export function buildApp(options: BuildAppOptions = {}) {
     app.post('/pharmacies/:id/inventory/import', {preHandler: adminAuth}, async (req, reply) => {
       if (typeof req.body !== 'string') return fail(reply, 400, 'Send text/csv');
       const {id: pharmacyId} = idParams.parse(req.params);
-      if (!await repository.getPharmacy(pharmacyId)) return fail(reply, 404, 'Pharmacy not found');
       const rows = req.body.split(/\r?\n/).map((line, i) => ({line: i + 1, cells: line.split(',').map(c => c.trim())})).filter(r => r.cells.some(Boolean));
       if (rows.length > 5000) return fail(reply, 400, 'At most 5000 rows per upload');
-      const catalog = await repository.listMedicines();
+      const [pharmacy, catalog] = await Promise.all([repository.getPharmacy(pharmacyId), repository.listMedicines()]);
+      if (!pharmacy) return fail(reply, 404, 'Pharmacy not found');
+      const matcher = createMedicineMatcher(catalog);
       const now = Date.now();
-      let updated = 0;
+      const toUpsert: {pharmacyId: string; medicineId: string; status: 'IN_STOCK' | 'OUT_OF_STOCK' | 'UNKNOWN'; quantity?: number; lastConfirmedAt: number}[] = [];
       const rejected: {line: number; reason: string}[] = [];
       for (const {line, cells: [name = '', value = '']} of rows) {
         if (line === 1 && /^(medicine|name)$/i.test(name)) continue;
         const stock = parseStock(value);
-        const medicine = name ? matchMedicine(name, catalog) : undefined;
+        const medicine = name ? matcher.match(name) : undefined;
         if (!stock) { rejected.push({line, reason: 'stock must be YES, NO or a quantity'}); continue; }
         if (!medicine) { rejected.push({line, reason: `medicine not recognised: ${name.slice(0, 60)}`}); continue; }
-        await repository.upsertInventory({pharmacyId, medicineId: medicine.id, ...stock, lastConfirmedAt: now});
-        updated++;
+        toUpsert.push({pharmacyId, medicineId: medicine.id, ...stock, lastConfirmedAt: now});
       }
-      return reply.send({updated, rejected});
+      if (toUpsert.length) await repository.upsertInventoryBatch(toUpsert);
+      return reply.send({updated: toUpsert.length, rejected});
     });
 
   });
 
   // Expire unanswered reservations (telling the customer to pick another pharmacy) and drop stale dedupe ids and sessions.
+  let sweeping = false;
   const sweeper = setInterval(() => {
+    if (sweeping) return;
+    sweeping = true;
     const now = Date.now();
-    expireReservations(repository, messaging, now, log).catch(error => log(error, 'reservation expiry sweep failed'));
-    repository.pruneEphemeral(now).catch(error => log(error, 'ephemeral prune failed'));
+    Promise.all([
+      expireReservations(repository, messaging, now, log).catch(error => log(error, 'reservation expiry sweep failed')),
+      repository.pruneEphemeral(now).catch(error => log(error, 'ephemeral prune failed')),
+    ]).finally(() => { sweeping = false; });
   }, 30_000);
   sweeper.unref();
   app.addHook('onClose', async () => clearInterval(sweeper));

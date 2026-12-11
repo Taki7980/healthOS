@@ -17,24 +17,31 @@ export const LANGUAGES = {
 export type Lang = keyof typeof LANGUAGES;
 export const isLang = (x: string): x is Lang => Object.hasOwn(LANGUAGES, x);
 
+const LANG_KEYS = Object.keys(LANGUAGES).filter(isLang);
+const CODE_TO_LANG = new Map<string, Lang>(LANG_KEYS.map(k => [LANGUAGES[k].code, k]));
+const NAME_TO_LANG = new Map<string, Lang>();
+for (const k of LANG_KEYS) {
+  const l = LANGUAGES[k];
+  NAME_TO_LANG.set(l.name.toLowerCase(), k);
+  NAME_TO_LANG.set(l.native.toLowerCase(), k);
+  for (const a of l.aliases) NAME_TO_LANG.set(a, k);
+}
+const LANGUAGE_MENU = LANG_KEYS.map(k => (k === 'en' ? 'English' : `${LANGUAGES[k].native} (${LANGUAGES[k].name})`)).join(', ');
+
 // Provider codes ("bn-IN", "od-IN") back to our key; unsupported languages fall back to English.
 export const langFromCode = (code: string | null | undefined): Lang | undefined =>
-  (Object.keys(LANGUAGES).filter(isLang)).find(k => LANGUAGES[k].code === code);
+  code ? CODE_TO_LANG.get(code) : undefined;
 
 // A typed language name ("Bengali", "বাংলা", "bangla") picks that language.
 export function langFromName(text: string): Lang | undefined {
-  const t = text.trim().toLowerCase();
-  return (Object.keys(LANGUAGES).filter(isLang)).find(k => {
-    const l = LANGUAGES[k];
-    return t === l.name.toLowerCase() || t === l.native.toLowerCase() || l.aliases.some(a => a === t);
-  });
+  return NAME_TO_LANG.get(text.trim().toLowerCase());
 }
 
 // Unicode block of the first Indic letter. Devanagari defaults to Hindi; the transliteration provider refines it (e.g. Marathi).
 const SCRIPTS: [RegExp, Lang][] = [[/[ऀ-ॿ]/, 'hi'], [/[ঀ-৿]/, 'bn'], [/[਀-੿]/, 'pa'], [/[઀-૿]/, 'gu'], [/[଀-୿]/, 'or'], [/[஀-௿]/, 'ta'], [/[ఀ-౿]/, 'te'], [/[ಀ-೿]/, 'kn'], [/[ഀ-ൿ]/, 'ml']];
 export const detectScript = (text: string): Lang | undefined => SCRIPTS.find(([re]) => re.test(text))?.[1];
 
-export const languageMenu = () => (Object.keys(LANGUAGES).filter(isLang)).map(k => (k === 'en' ? 'English' : `${LANGUAGES[k].native} (${LANGUAGES[k].name})`)).join(', ');
+export const languageMenu = () => LANGUAGE_MENU;
 
 const en = {
   welcome: 'Welcome to HealthOS. Send medicine names (comma separated) by text or voice note, then share your location. Reply 1, 2 or 3 to reserve. Reply LANGUAGE to change language, STOP to opt out. Not medical advice; prescription medicines need a valid prescription at pickup.',

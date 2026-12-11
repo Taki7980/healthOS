@@ -14,12 +14,16 @@ export interface Repository {
 
   // catalog
   listMedicines(): Promise<Medicine[]>;
+  getMedicine(id:string): Promise<Medicine|undefined>;
+  getMedicineByNormalizedName(normalizedName:string): Promise<Medicine|undefined>;
+  hasPrescriptionRequired(medicineIds:string[]): Promise<boolean>;
   createMedicine(medicine:Medicine): Promise<void>;
 
   // inventory
   listInventory(pharmacyId:string): Promise<Inventory[]>;
   findInventory(pharmacyIds:string[], medicineIds:string[]): Promise<Inventory[]>;
   upsertInventory(row:{pharmacyId:string; medicineId:string; status:Availability; quantity?:number; lastConfirmedAt:number}): Promise<Inventory>;
+  upsertInventoryBatch(rows:{pharmacyId:string; medicineId:string; status:Availability; quantity?:number; lastConfirmedAt:number}[]): Promise<void>;
 
   // searches
   createSearch(search:Search): Promise<void>;
