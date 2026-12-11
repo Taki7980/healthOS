@@ -11,10 +11,9 @@ export const prescriptionsEnabled = (messaging: MessagingProvider) => Boolean(en
 const customerMessages = async (repo: Repository, customerId: string) => t(sessionLang((await repo.getSession(customerId))?.language));
 
 export async function createReservation(repo: Repository, messaging: MessagingProvider, input: { searchId: string; customerId: string; pharmacyId: string }, now = Date.now(), log: (error: unknown, message: string) => void = () => {}) {
-  const search = await repo.getSearch(input.searchId);
+  const [search, pharmacy] = await Promise.all([repo.getSearch(input.searchId), repo.getPharmacy(input.pharmacyId)]);
   if (!search) throw Object.assign(new Error('Search not found'), { statusCode: 404 });
-  const pharmacy = await repo.getPharmacy(input.pharmacyId);
-  const stock = await repo.findInventory([input.pharmacyId], search.items.flatMap(x => x.medicineId ? [x.medicineId] : []));
+  const stock = pharmacy ? await repo.findInventory([input.pharmacyId], search.items.flatMap(x => x.medicineId ? [x.medicineId] : [])) : [];
   if (!pharmacy || !search.items.some(i => i.medicineId && stock.some(s => s.medicineId === i.medicineId && s.status === 'IN_STOCK' && now-s.lastConfirmedAt <= settings.inventoryFreshMs))) throw Object.assign(new Error('Inventory no longer available at this pharmacy'), { statusCode: 409 });
   // The insert itself enforces one PENDING reservation per search; a refused insert is retried only for an id collision.
   // shortcut: 6-digit ids (easy to type on WhatsApp) collide more as volume grows; widen when total reservations near ~100k.
@@ -42,15 +41,19 @@ export async function respondToReservation(repo: Repository, messaging: Messagin
   const reservation = await repo.getReservation(reservationId);
   if (!reservation) throw Object.assign(new Error('Reservation not found'), { statusCode: 404 });
   if (!await repo.transitionReservation(reservation.id, 'PENDING', response === 'CONFIRMED' ? 'CONFIRMED' : 'CANCELLED', now)) throw Object.assign(new Error('Reservation is no longer pending'), { statusCode: 409 });
-  const search = await repo.getSearch(reservation.searchId); const pharmacy = await repo.getPharmacy(reservation.pharmacyId);
+  const [search, pharmacy, session] = await Promise.all([
+    repo.getSearch(reservation.searchId),
+    repo.getPharmacy(reservation.pharmacyId),
+    repo.getSession(reservation.customerId),
+  ]);
   const phone = reservation.customerId.slice(reservation.customerId.indexOf(':') + 1);
   // The transition is committed: a throw here would make the provider retry into "no longer pending" and the customer would never hear.
   // shortcut: a failed customer notice is logged, not retried; add an outbox if these show up in logs.
   try {
-    const m = await customerMessages(repo, reservation.customerId);
+    const m = t(sessionLang(session?.language));
     if (response === 'CONFIRMED' && pharmacy && search) {
-      const ids = new Set(search.items.flatMap(i => i.medicineId ? [i.medicineId] : []));
-      const needsRx = prescriptionsEnabled(messaging) && (await repo.listMedicines()).some(x => ids.has(x.id) && x.requiresPrescription);
+      const ids = [...new Set(search.items.flatMap(i => i.medicineId ? [i.medicineId] : []))];
+      const needsRx = prescriptionsEnabled(messaging) && await repo.hasPrescriptionRequired(ids);
       const confirmed = m.confirmed(pharmacy.name, pharmacy.address ?? '', pharmacy.phoneNumber, `https://maps.google.com/?q=${pharmacy.latitude},${pharmacy.longitude}`);
       await messaging.sendText(phone, needsRx ? `${confirmed}
 ${m.sendPrescription}` : confirmed);
@@ -62,9 +65,23 @@ ${m.sendPrescription}` : confirmed);
 
 export async function expireReservations(repo: Repository, messaging: MessagingProvider, now = Date.now(), log: (error: unknown, message: string) => void = () => {}) {
   const expired = await repo.expireReservations(now);
+  if (!expired.length) return expired;
+  const pharmacyCache = new Map<string, Promise<Awaited<ReturnType<Repository['getPharmacy']>>>>();
+  const getPharmacy = (id: string) => {
+    let p = pharmacyCache.get(id);
+    if (!p) {
+      p = repo.getPharmacy(id);
+      pharmacyCache.set(id, p);
+    }
+    return p;
+  };
   // One failed send must not drop the rest. shortcut: a failed notice is logged, not retried; add an outbox if these show up in logs.
   for (const reservation of expired) {
-    try { const phone = reservation.customerId.slice(reservation.customerId.indexOf(':') + 1); const pharmacy = await repo.getPharmacy(reservation.pharmacyId); await messaging.sendText(phone, (await customerMessages(repo, reservation.customerId)).noResponse(pharmacy?.name ?? 'The pharmacy')); }
+    try {
+      const phone = reservation.customerId.slice(reservation.customerId.indexOf(':') + 1);
+      const [pharmacy, m] = await Promise.all([getPharmacy(reservation.pharmacyId), customerMessages(repo, reservation.customerId)]);
+      await messaging.sendText(phone, m.noResponse(pharmacy?.name ?? 'The pharmacy'));
+    }
     catch (error) { log(error, `expiry notice for ${reservation.id} failed`); }
   }
   return expired;

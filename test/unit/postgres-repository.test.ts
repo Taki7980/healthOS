@@ -30,7 +30,7 @@ describe('PostgresRepository setup', () => {
   it('applies migrations once and skips them on rerun', async () => {
     const db = new PGlite();
     open.push(db);
-    expect(await runMigrations(db, DB_DIR)).toEqual(['001_init.sql', '002_integrity.sql', '003_sweep_indexes.sql', '004_prescriptions_plan.sql']);
+    expect(await runMigrations(db, DB_DIR)).toEqual(['001_init.sql', '002_integrity.sql', '003_sweep_indexes.sql', '004_prescriptions_plan.sql', '005_performance_indexes.sql']);
     expect(await runMigrations(db, DB_DIR)).toEqual([]);
   });
 

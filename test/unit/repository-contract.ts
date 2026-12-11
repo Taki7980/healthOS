@@ -96,14 +96,37 @@ export const repositoryContract = (name: string, makeRepo: () => Promise<Reposit
 
   describe('medicines and inventory', () => {
     it('round-trips a medicine and omits absent optional fields', async () => {
-      await repo.createMedicine(medicine('cm1', { genericName: 'Telmisartan', strength: '40 mg', aliases: ['Telmi'] }));
+      await repo.createMedicine(medicine('cm1', { genericName: 'Telmisartan', strength: '40 mg', aliases: ['Telmi'], requiresPrescription: true }));
       await repo.createMedicine(medicine('cm2'));
       const list = await repo.listMedicines();
-      expect(list.find(m => m.id === 'cm1')).toEqual(medicine('cm1', { genericName: 'Telmisartan', strength: '40 mg', aliases: ['Telmi'] }));
+      expect(list.find(m => m.id === 'cm1')).toEqual(medicine('cm1', { genericName: 'Telmisartan', strength: '40 mg', aliases: ['Telmi'], requiresPrescription: true }));
       const bare = list.find(m => m.id === 'cm2');
       expect(bare?.genericName).toBeUndefined();
       expect(bare?.strength).toBeUndefined();
       expect(noNulls(bare ?? {})).toBe(true);
+      expect(await repo.getMedicine('cm1')).toEqual(list.find(m => m.id === 'cm1'));
+      expect(await repo.getMedicine('nope')).toBeUndefined();
+      expect(await repo.getMedicineByNormalizedName('normcm1')).toEqual(list.find(m => m.id === 'cm1'));
+      expect(await repo.getMedicineByNormalizedName('nope')).toBeUndefined();
+      expect(await repo.hasPrescriptionRequired(['cm1', 'cm2'])).toBe(true);
+      expect(await repo.hasPrescriptionRequired(['cm2'])).toBe(false);
+      expect(await repo.hasPrescriptionRequired([])).toBe(false);
+    });
+
+    it('upserts inventory in batches and keeps the last row for duplicate keys', async () => {
+      await repo.createPharmacy(pharmacy('ph1'));
+      await repo.createMedicine(medicine('cm1'));
+      await repo.createMedicine(medicine('cm2'));
+      await repo.upsertInventoryBatch([
+        { pharmacyId: 'ph1', medicineId: 'cm1', status: 'IN_STOCK', quantity: 5, lastConfirmedAt: NOW },
+        { pharmacyId: 'ph1', medicineId: 'cm2', status: 'OUT_OF_STOCK', lastConfirmedAt: NOW },
+        { pharmacyId: 'ph1', medicineId: 'cm1', status: 'IN_STOCK', quantity: 12, lastConfirmedAt: NOW + HOUR },
+      ]);
+      const rows = (await repo.listInventory('ph1')).sort((a, b) => a.medicineId.localeCompare(b.medicineId));
+      expect(rows).toEqual([
+        { pharmacyId: 'ph1', medicineId: 'cm1', status: 'IN_STOCK', quantity: 12, lastConfirmedAt: NOW + HOUR },
+        { pharmacyId: 'ph1', medicineId: 'cm2', status: 'OUT_OF_STOCK', lastConfirmedAt: NOW },
+      ]);
     });
 
     it('upserts inventory and overwrites the previous row', async () => {
